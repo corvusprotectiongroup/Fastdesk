@@ -41,3 +41,19 @@ FastDesk gives full control of a PC to whoever gets past the login, so it is bui
 - Anyone who can run code as your Windows user can read FastDesk's settings.
 
 Report vulnerabilities privately via the repository's Security tab.
+
+## Safeguards added in 1.7.0
+- **Security log** (`%LOCALAPPDATA%\FastDesk\audit.log`): every sign-in, failure, ban, pause, 2-step change and flood.
+  Tray icon -> *Security log*, or `FastDesk.exe --audit`.
+- **Sign-in report**: after you sign in the viewer shows when and from where the last sign-in was, how many failed
+  attempts happened since, and warns if this address has never signed in before.
+- **Automatic bans**: 20 failed sign-ins from one address (`ban_after`) blocks it for 6 hours (`ban_hours`). The host
+  drops its connections without answering. Bans survive restarts. Clear with the tray menu or `FastDesk.exe --unban`.
+- **Pause switch**: tray icon -> *Pause remote access* (or `--pause` / `--resume`) signs everyone out and refuses
+  new sign-ins until you resume. Only someone at the PC can undo it.
+- **Flood limits**: more than 240 requests a minute (`flood_per_min`) from a signed-out address gets 429; a viewer
+  sending more than 4,000 messages a second is cut off; TLS handshakes must finish within 10 seconds.
+- **Password rules**: new passwords need 12+ characters and may not contain common words (password, 123456, qwerty,
+  admin...).
+- Turning 2-step login on is still the single most effective step. Restricting to your own IP addresses
+  (`--allow`) or putting the PC behind a VPN such as Tailscale removes the exposure altogether.

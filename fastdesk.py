@@ -16,7 +16,7 @@ import threading, subprocess, ipaddress, datetime, shutil, logging
 from concurrent.futures import ThreadPoolExecutor
 
 APP = "FastDesk"
-VERSION = "1.6.1"
+VERSION = "1.7.0"
 REPO = "corvusprotectiongroup/Fastdesk"
 ASSET = "FastDesk-win.exe"   # release asset name (+ ".sig2" signature)
 # Ed25519 public key; releases must be signed with the matching private key (see release.ps1)
@@ -28,6 +28,8 @@ CFG = os.path.join(DATA, "config.json")
 CRT = os.path.join(DATA, "cert.pem")
 KEY = os.path.join(DATA, "key.pem")
 LOG = os.path.join(DATA, "host.log")
+AUDIT = os.path.join(DATA, "audit.log")
+STATE = os.path.join(DATA, "state.json")
 DEFAULT_PORT = 8443
 FROZEN = getattr(sys, "frozen", False)
 SELF = sys.executable if FROZEN else os.path.abspath(__file__)
@@ -71,8 +73,62 @@ def check_pw(pw):
     h = hash_pw(pw, bytes.fromhex(c["salt"]), c["iters"])
     return hmac.compare_digest(h, bytes.fromhex(c["hash"]))
 
+WEAK_BITS = ("password", "passw0rd", "123456", "654321", "qwerty", "letmein", "welcome", "admin", "iloveyou", "fastdesk",
+             "abc123", "111111", "000000", "changeme", "monkey", "dragon", "football", "baseball")
+PW_MSG = "Password must be at least 12 characters and must not contain common words like password, 123456, qwerty or admin."
+
 def pw_ok(pw):
-    return isinstance(pw, str) and len(pw) >= 12 and len(set(pw)) > 3
+    if not (isinstance(pw, str) and len(pw) >= 12 and len(set(pw)) > 3):
+        return False
+    low = pw.lower()
+    return not any(w in low for w in WEAK_BITS)
+
+# ---- persistent security state (bans, last sign-in) and an append-only audit log
+LOOPBACK = ("127.0.0.1", "::1")
+_ST = {"t": 0.0, "v": {}}
+
+def st_get(force=False):
+    if force or time.time() - _ST["t"] > 5:
+        try:
+            with open(STATE, "r", encoding="utf-8") as f:
+                v = json.load(f)
+        except Exception:
+            v = {}
+        _ST["v"], _ST["t"] = v, time.time()
+    return _ST["v"]
+
+def st_save(v):
+    os.makedirs(DATA, exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(v, f)
+    os.replace(tmp, STATE)
+    _ST["v"], _ST["t"] = v, time.time()
+
+def audit(ev, ip="", **kw):
+    rec = {"t": int(time.time()), "ev": ev, "ip": ip}
+    rec.update(kw)
+    try:
+        if os.path.exists(AUDIT) and os.path.getsize(AUDIT) > 1_000_000:
+            os.replace(AUDIT, AUDIT + ".1")
+        with open(AUDIT, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
+
+def is_banned(ip):
+    u = (st_get().get("bans") or {}).get(ip)
+    return bool(u and u > time.time())
+
+def ban_ip(ip, hours):
+    v = st_get(True)
+    b = {k: u for k, u in (v.get("bans") or {}).items() if u > time.time()}
+    b[ip] = time.time() + hours * 3600
+    v["bans"] = b
+    st_save(v)
+
+def clear_bans():
+    v = st_get(True); v["bans"] = {}; st_save(v)
 
 def b32_secret():
     return base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
@@ -726,6 +782,11 @@ class Session:
         self.clip_seq = user32.GetClipboardSequenceNumber()
         while not self.ws.closed:
             try:
+                if S().get("paused"):
+                    if self.rec:
+                        self.rec["exp"] = 0
+                    await self.ws.close(code=4002, message=b"paused")
+                    break
                 if self.rec and time.time() - self.rec["last"] > float(S().get("idle_minutes", 30)) * 60:
                     self.rec["exp"] = 0               # idle too long: end the session
                     await self.ws.close(code=4001, message=b"idle")
@@ -904,8 +965,25 @@ def make_app():
     def ua_hash(req):
         return hashlib.sha256(req.headers.get("User-Agent", "").encode()).hexdigest()[:16]
 
+    PRE = {}                                # unauthenticated request times per address (flood limit)
+
+    def flood_ok(ip):
+        now = time.time()
+        d = PRE.setdefault(ip, collections.deque())
+        while d and d[0] < now - 60:
+            d.popleft()
+        if len(d) >= int(S().get("flood_per_min", 240)):
+            return False
+        d.append(now)
+        if len(PRE) > 2000:                 # forget quiet addresses
+            for k in [k for k, v in PRE.items() if not v or v[-1] < now - 60]:
+                PRE.pop(k, None)
+        return True
+
     def authed(req):
         """Valid session bound to the same IP and browser that logged in; returns its record or None."""
+        if S().get("paused"):
+            return None                     # remote access paused from the PC itself: nobody is signed in
         t = req.cookies.get(COOKIE)
         r = TOKENS.get(t)
         if not r:
@@ -936,6 +1014,12 @@ def make_app():
     async def guard(req, handler):
         if not ip_allowed(req.remote):
             return web.Response(status=403)
+        if is_banned(req.remote):           # repeated failed sign-ins: drop the connection without a word
+            if req.transport:
+                req.transport.close()
+            return web.Response(status=403)
+        if authed(req) is None and not flood_ok(req.remote or "?"):
+            return web.Response(status=429)
         try:
             resp = await handler(req)
         except web.HTTPException as e:
@@ -966,6 +1050,8 @@ def make_app():
             raise web.HTTPForbidden()
         if (req.content_length or 0) > 4096:
             raise web.HTTPRequestEntityTooLarge(max_size=4096, actual_size=req.content_length)
+        if S().get("paused"):
+            return web.json_response({"error": "Remote access is paused on this PC."}, status=503)
         ip = req.remote or "?"
         now = time.time()
         while GFAIL and GFAIL[0] < now - 600:
@@ -998,13 +1084,25 @@ def make_app():
             FAILS[ip] = f
             GFAIL.append(now)
             logging.warning("failed login from %s (%d) ua=%s", ip, f[0], req.headers.get("User-Agent", "")[:80])
+            audit("login_fail", ip, n=f[0], ua=req.headers.get("User-Agent", "")[:80])
+            v = st_get(True); v["fails_since"] = int(v.get("fails_since", 0)) + 1; st_save(v)
+            if f[0] >= int(S().get("ban_after", 20)) and (ip not in LOOPBACK or S().get("ban_loopback")):
+                hrs = float(S().get("ban_hours", 6))
+                ban_ip(ip, hrs); audit("ban", ip, hours=hrs); logging.warning("banned %s for %s hours", ip, hrs)
             await asyncio.sleep(0.6)
             return web.json_response({"error": "Wrong password or code."}, status=401)
         FAILS.pop(ip, None)
         tok = secrets.token_urlsafe(32)
         TOKENS[tok] = {"exp": time.time() + SESSION_MAX, "last": time.time(), "ip": req.remote, "ua": ua_hash(req)}
         logging.info("login ok from %s", ip)
-        r = web.json_response({"ok": True})
+        v = st_get(True)
+        known = list(v.get("ips") or [])
+        notice = {"last": v.get("last_ok"), "fails": int(v.get("fails_since", 0)),
+                  "new_ip": bool(known) and ip not in known, "twofa": bool(c.get("totp"))}
+        v["last_ok"] = {"t": int(time.time()), "ip": ip}; v["fails_since"] = 0
+        v["ips"] = ([ip] + [x for x in known if x != ip])[:20]
+        st_save(v); audit("login_ok", ip, new_ip=notice["new_ip"])
+        r = web.json_response({"ok": True, "notice": notice})
         r.set_cookie(COOKIE, tok, httponly=True, secure=True, samesite="Strict", max_age=SESSION_MAX, path="/")
         return r
 
@@ -1024,6 +1122,7 @@ def make_app():
             FAILS[ip] = f
             GFAIL.append(now)
             logging.warning("failed re-auth from %s", ip)
+            audit("reauth_fail", ip)
             await asyncio.sleep(0.6)
         return ok
 
@@ -1076,6 +1175,7 @@ def make_app():
         c["totp"] = secret; save_cfg(c); _SC["t"] = 0
         rec.pop("pending_totp", None)
         logging.info("2-step login enabled from %s", req.remote)
+        audit("2fa_on", req.remote)
         return web.json_response({"ok": True})
 
     async def tf_disable(req):
@@ -1096,6 +1196,7 @@ def make_app():
             return web.json_response({"error": "Wrong password or code."}, status=401)
         c.pop("totp", None); save_cfg(c); _SC["t"] = 0
         logging.info("2-step login disabled from %s", req.remote)
+        audit("2fa_off", req.remote)
         return web.json_response({"ok": True})
 
     async def logout(req):
@@ -1124,9 +1225,16 @@ def make_app():
         task2 = asyncio.create_task(s.cursor_pump())
         logging.info("viewer connected from %s", req.remote)
         try:
+            flood = [time.time(), 0]
             async for msg in ws:
                 if msg.type == web.WSMsgType.TEXT:
                     d = msg.data
+                    tnow = time.time()
+                    if tnow - flood[0] >= 1:
+                        flood[0], flood[1] = tnow, 0
+                    flood[1] += 1
+                    if flood[1] > 4000:          # far beyond any human: a runaway or hostile client
+                        audit("ws_flood", req.remote); await ws.close(code=4003, message=b"too fast"); break
                     if d == "a":
                         s.inflight = max(0, s.inflight - 1); continue
                     try:
@@ -1287,9 +1395,11 @@ def run_host():
     start_tray(cfg)
 
     async def main():
-        runner = web.AppRunner(make_app(), access_log=None)
+        runner = web.AppRunner(make_app(), access_log=None, keepalive_timeout=15, max_line_size=4096, max_field_size=8190)
         await runner.setup()
-        await web.TCPSite(runner, "0.0.0.0", cfg["port"], ssl_context=ctx).start()
+        # same as web.TCPSite, plus a deadline for the TLS handshake so half-open connections can't pile up
+        await asyncio.get_running_loop().create_server(runner.server, "0.0.0.0", cfg["port"], ssl=ctx,
+                                                       ssl_handshake_timeout=10, backlog=128, reuse_address=True)
         logging.info("FastDesk host listening on :%d", cfg["port"])
         await asyncio.Event().wait()
     asyncio.run(main())
@@ -1309,7 +1419,7 @@ def _elevated_netsh(args):
 def install(password, port=DEFAULT_PORT, firewall=True, allow=None):
     import winreg
     if not pw_ok(password):
-        raise ValueError("Password must be at least 12 characters.")
+        raise ValueError(PW_MSG)
     allow = [str(ipaddress.ip_network(a.strip(), strict=False)) for a in (allow or []) if a.strip()]
     _kill_others()
     os.makedirs(DATA, exist_ok=True)
@@ -1527,15 +1637,42 @@ def start_tray(cfg):
     def setup(icon, item=None):
         subprocess.Popen([SELF] if FROZEN else [sys.executable, SELF], env=clean_env())
 
+    def is_paused():
+        return bool((load_cfg() or {}).get("paused"))
+
+    def toggle_pause(icon, item=None):
+        c = load_cfg() or {}
+        c["paused"] = not c.get("paused"); save_cfg(c); _SC["t"] = 0
+        if c["paused"]:
+            TOKENS.clear()
+        audit("paused" if c["paused"] else "resumed", "this-pc")
+        icon.update_menu()
+        icon.notify("Remote access is PAUSED. Nobody can sign in until you resume." if c["paused"]
+                    else "Remote access resumed.", "FastDesk")
+
+    def open_audit(icon, item=None):
+        try:
+            if not os.path.exists(AUDIT):
+                open(AUDIT, "a").close()
+            os.startfile(AUDIT)
+        except Exception as e:
+            icon.notify("Could not open the security log: %s" % e, "FastDesk")
+
+    def unban_all(icon, item=None):
+        clear_bans(); audit("unban_all", "this-pc"); icon.notify("Cleared all blocked addresses.", "FastDesk")
+
     def quit_(icon, item=None):
         icon.stop(); os._exit(0)
 
     M, I = pystray.MenuItem, pystray.Menu
-    menu = I(M("FastDesk %s - running" % VERSION, None, enabled=False),
+    menu = I(M(lambda i: "FastDesk %s - %s" % (VERSION, "PAUSED" if is_paused() else "running"), None, enabled=False),
+             M(lambda i: "Resume remote access" if is_paused() else "Pause remote access", toggle_pause),
              M(lambda i: "Update to v%s now" % UPDATE["avail"], update_now, visible=lambda i: bool(UPDATE["avail"])),
              M("Check for updates", check),
              M("Open in browser", lambda i, it: webbrowser.open(url)),
              M("Settings", setup),
+             M("Security log", open_audit),
+             M("Clear blocked addresses", unban_all),
              M("Exit FastDesk", quit_))
     icon = pystray.Icon("FastDesk", img, "FastDesk", menu)
     threading.Thread(target=icon.run, daemon=True).start()
@@ -1573,7 +1710,7 @@ def gui():
                 _kill_others(); subprocess.Popen('"%s" --host' % SELF if FROZEN else [sys.executable, SELF, "--host"], creationflags=NOWIN, env=clean_env())
                 messagebox.showinfo("FastDesk", "Password changed.")
             elif p:
-                messagebox.showerror("FastDesk", "Password must be at least 12 characters.")
+                messagebox.showerror("FastDesk", PW_MSG)
         def un():
             if messagebox.askyesno("FastDesk", "Remove FastDesk from this PC?"):
                 uninstall(); root.destroy()
@@ -1644,7 +1781,7 @@ def gui():
 
         def go():
             if not pw_ok(pw.get()):
-                return messagebox.showerror("FastDesk", "Password must be at least 12 characters.")
+                return messagebox.showerror("FastDesk", PW_MSG)
             if pw.get() != pw2.get():
                 return messagebox.showerror("FastDesk", "Passwords don't match.")
             try:
@@ -1722,6 +1859,7 @@ button{cursor:pointer}
 </main></div>
 <script>
 const $=s=>document.querySelector(s);
+let NOTICE=null;
 const EYE='<svg width=20 height=20 viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx=12 cy=12 r=3 /></svg>',EYE_OFF='<svg width=20 height=20 viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M17.9 17.9A10 10 0 0 1 12 19c-6.4 0-10-7-10-7a17 17 0 0 1 4.1-4.9M9.9 5.2A9.6 9.6 0 0 1 12 5c6.4 0 10 7 10 7a17 17 0 0 1-2.2 3.2M1 1l22 22"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>';
 let lockT=null;
 function msg(t,kind){const e=$('#err');e.className=kind||'';e.textContent=t||'';if(kind=='err'){void e.offsetWidth;e.classList.add('shake')}}
@@ -1738,7 +1876,7 @@ function showLogin(){$('#login').style.display='flex';setTimeout(()=>$('#pw').fo
 async function boot(){try{const r=await fetch('/api/session');r.ok?enter():showLogin()}catch(_){showLogin();msg('Cannot reach this PC. Check the connection.','err')}}
 $('#lf').onsubmit=async e=>{e.preventDefault();const b=$('#go');if(b.disabled)return;b.disabled=true;b.classList.add('busy');msg('');
  try{const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:$('#pw').value,code:$('#cd').value})});
-  if(r.ok){if($('#cd').value)localStorage.setItem('fd2','1');$('#pw').value='';$('#cd').value='';b.classList.remove('busy');b.disabled=false;enter();return}
+  if(r.ok){if($('#cd').value)localStorage.setItem('fd2','1');$('#pw').value='';$('#cd').value='';b.classList.remove('busy');b.disabled=false;try{NOTICE=(await r.json()).notice||null}catch(_){}enter();return}
   const j=await r.json().catch(()=>({})),m=/(\d+)\s*s\b/.exec(j.error||'');
   if(r.status==429&&m){b.classList.remove('busy');return lock(+m[1])}
   msg(j.error||'Sign-in failed.','err');$('#cd').value='';(($('.f2').classList.contains('on')&&$('#pw').value)?$('#cd'):$('#pw')).focus()
@@ -1764,6 +1902,8 @@ canvas{background:#000;outline:none;display:block}
 #m2q{display:none;width:230px;height:230px;align-self:center;background:#fff;border-radius:8px;image-rendering:pixelated}
 #m2e{color:#ff7b7b;font-size:13px;min-height:1.2em}#m2t{font-size:14px;color:#c5cadb;word-break:break-all}
 #dl{position:fixed;left:50%;bottom:64px;transform:translateX(-50%);display:none;align-items:center;gap:10px;background:#151925f2;border:1px solid #262c3d;border-radius:12px;padding:10px 12px;font-size:13px;z-index:7;max-width:92vw}#ib{position:fixed;top:10px;left:50%;transform:translateX(-50%);display:none;max-width:min(560px,92vw);background:#3a1d1d;border:1px solid #7a2e2e;color:#ffd3d3;border-radius:10px;padding:9px 14px;font-size:13px;z-index:8;text-align:center;line-height:1.4}
+#nb{position:fixed;left:12px;bottom:12px;display:none;align-items:center;gap:10px;background:#151925f2;border:1px solid #262c3d;border-radius:12px;padding:9px 12px;font-size:12.5px;z-index:7;max-width:min(640px,94vw);line-height:1.4;color:#c5cadb}
+#nb.warn{border-color:#a8741a;color:#ffe2a8;background:#2a2112f2}#nb button{padding:4px 10px;font-size:13px}
 #dlt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:50vw}#dl button{padding:6px 12px;font-size:13px}</style>`);
 document.body.insertAdjacentHTML('beforeend',`<div id=view><canvas id=cv tabindex=0></canvas></div>
 <svg id=gh width=20 height=24 viewBox="0 0 20 24"><path d="M2 2v18l5-5 4 8 3-1-4-8h7z" fill="#fff" stroke="#000" stroke-width="1.5"/></svg>
@@ -1782,6 +1922,7 @@ document.body.insertAdjacentHTML('beforeend',`<div id=view><canvas id=cv tabinde
 <img id=m2q alt="QR code"><input id=m2p type=password placeholder=Password><input id=m2c inputmode=numeric maxlength=8 placeholder="6-digit code">
 <div id=m2e></div><div style="display:flex;gap:8px"><button id=m2b style="flex:1">Continue</button><button class=g id=m2x>Close</button></div></div></div>
 <div id=ib></div>
+<div id=nb><span id=nbt></span><button class=g id=nbx>&times;</button></div>
 <div id=msg></div>
 <div id=dl><span id=dlt></span><button id=dlb>Download</button><button class=g id=dlx>&times;</button></div>`);
 const cv=$('#cv'),g=cv.getContext('2d');
@@ -1793,10 +1934,10 @@ function start(){$('#login').style.display='none';$('#view').style.display='flex
  ws=new WebSocket('wss://'+location.host+'/ws');ws.binaryType='arraybuffer';
  ws.onopen=()=>{tries=0;$('#msg').style.display='none';preset();res();cv.focus();pingT=setInterval(()=>send({t:'p',c:performance.now()}),2000)};
  ws.onclose=async e=>{clearInterval(pingT);$('#gh').style.display='none';
-  if(!quit&&e.code!=4000&&e.code!=4001&&tries<30){tries++;toast('Connection lost — reconnecting…',60000);
+  if(!quit&&e.code!=4000&&e.code!=4001&&e.code!=4002&&e.code!=4003&&tries<30){tries++;toast('Connection lost — reconnecting…',60000);
    await new Promise(r=>setTimeout(r,1500));try{const r=await fetch('/api/session');if(r.ok)return start()}catch(_){return ws.onclose(e)}}
   $('#view').style.display='none';$('#bar').style.display='none';$('#login').style.display='flex';
-  msg(e.code==4000?'Session taken over by another viewer.':e.code==4001?'Signed out after being idle.':quit?'':'Disconnected.','info');setTimeout(()=>$('#pw').focus(),60)};
+  msg(e.code==4000?'Session taken over by another viewer.':e.code==4001?'Signed out after being idle.':e.code==4002?'Remote access was paused on this PC.':e.code==4003?'Connection closed: too many messages.':quit?'':'Disconnected.','info');setTimeout(()=>$('#pw').focus(),60)};
  ws.onmessage=m=>{if(typeof m.data=='string'){const j=JSON.parse(m.data);
    if(j.t=='hello'){W=cv.width=j.w;H=cv.height=j.h;fit();const s=$('#mon');s.innerHTML='';j.mons.forEach(x=>s.add(new Option('Monitor '+x.i+' ('+x.w+'×'+x.h+')',x.i)));s.value=j.mon}
    else if(j.t=='pong')lat=Math.round(performance.now()-j.c);
@@ -1883,7 +2024,16 @@ $('#m2b').onclick=async()=>{$('#m2e').textContent='';
   $('#m2').style.display='none';toast('2-step login is ON',5000);cv.focus()}
  else{const[ok,j]=await api('/api/2fa/disable',{password:$('#m2p').value,code:$('#m2c').value});if(!ok)return $('#m2e').textContent=j.error||'Failed';
   $('#m2').style.display='none';toast('2-step login is OFF',5000);cv.focus()}};
-function begin(){quit=false;tries=0;start()}
+function ago(t){const x=Math.max(0,Date.now()/1000-t);if(x<90)return'moments ago';if(x<5400)return Math.round(x/60)+' min ago';if(x<172800)return Math.round(x/3600)+' hours ago';return Math.round(x/86400)+' days ago'}
+function showNotice(n){const parts=[];let warn=false;
+ parts.push(n.last?'Last sign-in '+ago(n.last.t)+' from '+n.last.ip:'First sign-in on this PC');
+ if(n.fails>0){parts.push(n.fails+' failed sign-in attempt'+(n.fails>1?'s':'')+' since then');warn=true}
+ if(n.new_ip){parts.push('this is a new address');warn=true}
+ if(!n.twofa)parts.push('Tip: turn on 2-step login (2-step button)');
+ const b=$('#nb');$('#nbt').textContent=parts.join(' \u00b7 ');b.className=warn?'warn':'';b.style.display='flex';
+ clearTimeout(showNotice.t);if(!warn)showNotice.t=setTimeout(()=>b.style.display='none',15000)}
+$('#nbx').onclick=()=>$('#nb').style.display='none';
+function begin(){quit=false;tries=0;start();if(NOTICE){showNotice(NOTICE);NOTICE=null}}
 """
 
 # --------------------------------------------------------------------------- entry
@@ -1897,7 +2047,7 @@ def main():
     elif "--install" in a:
         pw = opt("--password")
         if not pw_ok(pw):
-            sys.exit("--password (min 12 chars) required")
+            sys.exit(PW_MSG)
         allow = [x for x in (opt("--allow", "") or "").split(",") if x.strip()]
         for u in install(pw, int(opt("--port", DEFAULT_PORT)), allow=allow):
             print(u)
@@ -1909,6 +2059,23 @@ def main():
         print("Add this to an authenticator app:\n" + totp_uri(c["totp"]) + "\nSecret: " + c["totp"])
     elif "--disable-2fa" in a:
         c = load_cfg() or {}; c.pop("totp", None); save_cfg(c)
+    elif "--pause" in a or "--resume" in a:
+        c = load_cfg()
+        if not c:
+            sys.exit("install first")
+        c["paused"] = "--pause" in a; save_cfg(c)
+        audit("paused" if c["paused"] else "resumed", "this-pc")
+        print("Remote access is now " + ("PAUSED" if c["paused"] else "resumed") + " (takes effect within 5 seconds).")
+    elif "--unban" in a:
+        clear_bans(); audit("unban_all", "this-pc"); print("All blocked addresses cleared (takes effect within 5 seconds).")
+    elif "--audit" in a:
+        try:
+            with open(AUDIT, "r", encoding="utf-8") as f:
+                for line in f.readlines()[-40:]:
+                    r = json.loads(line)
+                    print(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r.pop("t"))), r.pop("ev"), r.pop("ip", ""), r or "")
+        except FileNotFoundError:
+            print("No security events recorded yet.")
     elif "--configure" in a:   # config only, no autostart/firewall (dev/testing)
         set_password(opt("--configure"), opt("--port", DEFAULT_PORT)); ensure_cert()
     elif "--upgrade" in a:

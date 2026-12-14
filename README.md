@@ -22,6 +22,11 @@ Silent install: `FastDesk.exe --install --password "<12+ chars>" --port 8443 --a
 - Turn off with `"allow_upload": false` (to the PC) and/or `"allow_download": false` (from the PC) in
   `%LOCALAPPDATA%\FastDesk\config.json`.
 
+## Safeguards
+Security log, sign-in report with new-address warning, automatic 6-hour bans after repeated failures, a tray
+*Pause remote access* switch, flood limits and password rules. See [SECURITY.md](SECURITY.md). Command line:
+`--audit` (recent events), `--pause` / `--resume`, `--unban`.
+
 ## Updates
 Installed hosts check the latest GitHub Release at startup and every 6 hours (tray icon: *Check for updates*).
 A release must contain `FastDesk-win.exe` and `FastDesk-win.exe.sig2`. Hosts refuse anything whose
