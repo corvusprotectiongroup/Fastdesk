@@ -11,12 +11,12 @@ enter the password, and get the screen with mouse + keyboard.
 Transport: HTTPS/WSS (TLS, self-signed cert you can pin by fingerprint), changed-tile JPEG
 streaming with ack-based backpressure so latency stays low.
 """
-import sys, os, io, json, time, ssl, asyncio, secrets, hashlib, hmac, socket, ctypes, struct
+import sys, os, io, json, time, ssl, asyncio, secrets, hashlib, hmac, socket, ctypes, struct, collections, base64
 import threading, subprocess, ipaddress, datetime, shutil, logging
 from concurrent.futures import ThreadPoolExecutor
 
 APP = "FastDesk"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 REPO = "corvusprotectiongroup/Fastdesk"
 # Ed25519 public key; releases must be signed with the matching private key (see release.ps1)
 UPDATE_PUBKEY = "m1O07Kx7WVeRJ1fzrhWl4fYs2Ss2hoZqa1aw3eebKq0="
@@ -62,6 +62,44 @@ def check_pw(pw):
         return False
     h = hash_pw(pw, bytes.fromhex(c["salt"]), c["iters"])
     return hmac.compare_digest(h, bytes.fromhex(c["hash"]))
+
+def pw_ok(pw):
+    return isinstance(pw, str) and len(pw) >= 12 and len(set(pw)) > 3
+
+def b32_secret():
+    return base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+
+def _totp(secret, step):
+    key = base64.b32decode(secret + "=" * (-len(secret) % 8), casefold=True)
+    h = hmac.new(key, struct.pack(">Q", step), "sha1").digest()
+    o = h[-1] & 15
+    return "%06d" % ((int.from_bytes(h[o:o + 4], "big") & 0x7FFFFFFF) % 1000000)
+
+TOTP_LAST = {"step": 0}
+
+def totp_check(secret, code):
+    """RFC 6238 code check (+-30s). Each code works once: replays are rejected."""
+    code = "".join(ch for ch in str(code) if ch.isdigit())
+    now = int(time.time() // 30)
+    good = None
+    for st in (now - 1, now, now + 1):
+        if hmac.compare_digest(_totp(secret, st), code) and st > TOTP_LAST["step"]:
+            good = st
+    if good is None:
+        return False
+    TOTP_LAST["step"] = good
+    return True
+
+def totp_uri(secret):
+    return "otpauth://totp/FastDesk:%s?secret=%s&issuer=FastDesk" % (socket.gethostname(), secret)
+
+def _lock_dir(path):
+    """Restrict a folder to this user (+SYSTEM) so other local accounts can't read the password hash or TLS key."""
+    try:
+        subprocess.run(["icacls", path, "/inheritance:r", "/grant:r", "%s:(OI)(CI)F" % os.environ.get("USERNAME", ""),
+                        "*S-1-5-18:(OI)(CI)F"], creationflags=NOWIN, capture_output=True)
+    except Exception:
+        pass
 
 def local_ips():
     ips = []
@@ -356,6 +394,7 @@ class Session:
         self.tw, self.th = 1920, 1080     # stream is fitted inside this (never upscaled); 0 = native
         self.clip_seq = 0
         self.reset_cap = False
+        self.rec = None
 
     # ---- worker thread
     def _jpeg(self, a, q):
@@ -467,9 +506,15 @@ class Session:
         self.clip_seq = user32.GetClipboardSequenceNumber()
         while not self.ws.closed:
             try:
+                if self.rec and time.time() - self.rec["last"] > float(S().get("idle_minutes", 30)) * 60:
+                    self.rec["exp"] = 0               # idle too long: end the session
+                    await self.ws.close(code=4001, message=b"idle")
+                    break
                 ci.cbSize = ctypes.sizeof(CURSORINFO)
                 if user32.GetCursorInfo(ctypes.byref(ci)):
                     l, t, w, h = self.geom
+                    if w <= 1:           # no frame captured yet, geometry unknown
+                        await asyncio.sleep(0.05); continue
                     cur = (round((ci.x - l) / max(1, w - 1), 4), round((ci.y - t) / max(1, h - 1), 4), cursor_shape(ci))
                     if cur != last:
                         last = cur
@@ -479,7 +524,7 @@ class Session:
                     self.clip_seq = seq
                     txt = clip_get()
                     if txt:
-                        await self.ws.send_json({"t": "clip", "s": txt[:1_000_000]})
+                        await self.ws.send_json({"t": "clip", "s": txt[:200_000]})
             except Exception:
                 logging.exception("cursor pump")
             await asyncio.sleep(0.016)
@@ -520,13 +565,13 @@ class Session:
             for c in reversed(codes):
                 key_event(c, False); time.sleep(0.02)
         elif t == "setclip":
-            clip_set(str(j.get("s", ""))[:1_000_000])
+            clip_set(str(j.get("s", ""))[:200_000])
             self.clip_seq = user32.GetClipboardSequenceNumber()
 
     def apply_res(self, j):
         """Runs in a worker thread (display changes can take a second or two)."""
         mode = j.get("mode", "cap")
-        w, h = max(0, int(j.get("w", 0))), max(0, int(j.get("h", 0)))
+        w, h = min(8192, max(0, int(j.get("w", 0)))), min(8192, max(0, int(j.get("h", 0))))
         out = {"t": "resinfo", "ok": True, "mode": mode, "w": w, "h": h}
         if mode == "host" and w and h:
             ok, cur, modes = set_host_resolution(w, h)
@@ -553,66 +598,156 @@ class Session:
 
 # --------------------------------------------------------------------------- web server
 
-TOKENS = {}   # token -> expiry
+TOKENS = {}   # token -> {"exp","last","ip","ua"}
 FAILS = {}    # ip -> [count, locked_until]
+HITS = {}     # ip -> recent login attempt times (rate limit, success or not)
+GFAIL = collections.deque()   # recent failed logins from anywhere (global breaker)
 ACTIVE = {"ws": None}
+SESSION_MAX = 8 * 3600
+COOKIE = "__Host-fd"          # __Host- prefix: browser only accepts it Secure, Path=/, no Domain
+INPUT_TYPES = {"m", "b", "w", "k", "text", "combo", "setclip", "mon", "res"}
+
+_SC = {"t": 0.0, "c": {}}
+def S():
+    """Settings from config.json, re-read at most every 5 seconds."""
+    if time.time() - _SC["t"] > 5:
+        _SC["c"] = load_cfg() or {}; _SC["t"] = time.time()
+    return _SC["c"]
+
+def ip_allowed(ip):
+    allow = S().get("allow") or []
+    if not allow:
+        return True
+    try:
+        a = ipaddress.ip_address((ip or "").split("%")[0])
+        a = getattr(a, "ipv4_mapped", None) or a
+    except ValueError:
+        return False
+    if a.is_loopback:
+        return True
+    for n in allow:
+        try:
+            if a in ipaddress.ip_network(n, strict=False):
+                return True
+        except ValueError:
+            pass
+    return False
 
 def make_app():
     from aiohttp import web
+    login_sem = asyncio.Semaphore(2)     # cap concurrent PBKDF2 work so login spam can't pin the CPU
+
+    def ua_hash(req):
+        return hashlib.sha256(req.headers.get("User-Agent", "").encode()).hexdigest()[:16]
 
     def authed(req):
-        t = req.cookies.get("fd")
-        exp = TOKENS.get(t)
-        if exp and exp > time.time():
-            return True
-        TOKENS.pop(t, None)
-        return False
+        """Valid session bound to the same IP and browser that logged in; returns its record or None."""
+        t = req.cookies.get(COOKIE)
+        r = TOKENS.get(t)
+        if not r:
+            return None
+        now = time.time()
+        idle = float(S().get("idle_minutes", 30)) * 60
+        if r["exp"] < now or now - r["last"] > idle or r["ip"] != req.remote or r["ua"] != ua_hash(req):
+            TOKENS.pop(t, None)
+            return None
+        return r
+
+    def origin_ok(req):
+        org = req.headers.get("Origin")
+        return bool(org) and org.split("://", 1)[-1] == req.headers.get("Host")
+
+    @web.middleware
+    async def guard(req, handler):
+        if not ip_allowed(req.remote):
+            return web.Response(status=403)
+        try:
+            resp = await handler(req)
+        except web.HTTPException as e:
+            resp = e
+        h = resp.headers
+        h["Strict-Transport-Security"] = "max-age=31536000"
+        h["X-Content-Type-Options"] = "nosniff"
+        h["X-Frame-Options"] = "DENY"
+        h["Referrer-Policy"] = "no-referrer"
+        h["Cross-Origin-Opener-Policy"] = "same-origin"
+        h["Cross-Origin-Resource-Policy"] = "same-origin"
+        h["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+        h["Cache-Control"] = "no-store"
+        return resp
 
     async def index(req):
-        return web.Response(text=PAGE, content_type="text/html",
-                            headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY",
-                                     "Referrer-Policy": "no-referrer"})
+        nonce = secrets.token_urlsafe(16)
+        resp = web.Response(text=PAGE.replace("<script>", '<script nonce="%s">' % nonce, 1), content_type="text/html")
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'none'; script-src 'nonce-%s'; style-src 'unsafe-inline'; img-src 'self' blob: data:; "
+            "connect-src 'self' wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" % nonce)
+        return resp
 
     async def session(req):
-        return web.json_response({"ok": authed(req)}, status=200 if authed(req) else 401)
+        ok = authed(req) is not None
+        return web.json_response({"ok": ok}, status=200 if ok else 401)
 
     async def login(req):
+        if not origin_ok(req):
+            raise web.HTTPForbidden()
+        if (req.content_length or 0) > 4096:
+            raise web.HTTPRequestEntityTooLarge(max_size=4096, actual_size=req.content_length)
         ip = req.remote or "?"
+        now = time.time()
+        while GFAIL and GFAIL[0] < now - 600:
+            GFAIL.popleft()
+        if len(GFAIL) >= 30:      # someone is hammering from many addresses: pause everyone briefly
+            return web.json_response({"error": "Temporarily locked. Try again in a few minutes."}, status=429)
+        hits = HITS.setdefault(ip, collections.deque())
+        while hits and hits[0] < now - 60:
+            hits.popleft()
+        if len(hits) >= 10:
+            return web.json_response({"error": "Too many attempts. Slow down."}, status=429)
+        hits.append(now)
         f = FAILS.get(ip, [0, 0])
-        if f[1] > time.time():
-            return web.json_response({"error": "Too many attempts. Wait %ds." % int(f[1] - time.time())}, status=429)
+        if f[1] > now:
+            return web.json_response({"error": "Too many attempts. Wait %ds." % int(f[1] - now)}, status=429)
         try:
-            pw = (await req.json()).get("password", "")
+            body = await req.json()
+            pw, code = str(body.get("password", ""))[:256], str(body.get("code", ""))[:16]
         except Exception:
-            pw = ""
-        ok = await asyncio.get_running_loop().run_in_executor(None, check_pw, str(pw))
+            pw = code = ""
+        async with login_sem:
+            ok = await asyncio.get_running_loop().run_in_executor(None, check_pw, pw)
+        c = load_cfg() or {}
+        if ok and c.get("totp"):
+            ok = totp_check(c["totp"], code)
         if not ok:
             f[0] += 1
             if f[0] >= 5:
                 f[1] = time.time() + min(900, 15 * 2 ** (f[0] - 5))
             FAILS[ip] = f
-            logging.warning("failed login from %s (%d)", ip, f[0])
+            GFAIL.append(now)
+            logging.warning("failed login from %s (%d) ua=%s", ip, f[0], req.headers.get("User-Agent", "")[:80])
             await asyncio.sleep(0.6)
-            return web.json_response({"error": "Wrong password."}, status=401)
+            return web.json_response({"error": "Wrong password or code."}, status=401)
         FAILS.pop(ip, None)
         tok = secrets.token_urlsafe(32)
-        TOKENS[tok] = time.time() + 12 * 3600
+        TOKENS[tok] = {"exp": time.time() + SESSION_MAX, "last": time.time(), "ip": req.remote, "ua": ua_hash(req)}
         logging.info("login ok from %s", ip)
         r = web.json_response({"ok": True})
-        r.set_cookie("fd", tok, httponly=True, secure=True, samesite="Strict", max_age=12 * 3600)
+        r.set_cookie(COOKIE, tok, httponly=True, secure=True, samesite="Strict", max_age=SESSION_MAX, path="/")
         return r
 
     async def logout(req):
-        TOKENS.pop(req.cookies.get("fd"), None)
+        if not origin_ok(req):
+            raise web.HTTPForbidden()
+        TOKENS.pop(req.cookies.get(COOKIE), None)
         return web.json_response({"ok": True})
 
     async def ws_handler(req):
-        if not authed(req):
+        rec = authed(req)
+        if not rec:
             raise web.HTTPUnauthorized()
-        org = req.headers.get("Origin")
-        if org and org.split("://", 1)[-1] != req.headers.get("Host"):
+        if not origin_ok(req):
             raise web.HTTPForbidden()
-        ws = web.WebSocketResponse(max_msg_size=2 << 20, heartbeat=20, compress=False)
+        ws = web.WebSocketResponse(max_msg_size=1 << 20, heartbeat=20, compress=False)
         await ws.prepare(req)
         old = ACTIVE["ws"]
         if old is not None and not old.closed:
@@ -621,6 +756,7 @@ def make_app():
         if RES["timer"]:
             RES["timer"].cancel(); RES["timer"] = None
         s = Session(ws)
+        s.rec = rec
         task = asyncio.create_task(s.pump())
         task2 = asyncio.create_task(s.cursor_pump())
         logging.info("viewer connected from %s", req.remote)
@@ -632,9 +768,12 @@ def make_app():
                         s.inflight = max(0, s.inflight - 1); continue
                     try:
                         j = json.loads(d)
-                        if j.get("t") == "p":
+                        t = j.get("t")
+                        if t == "p":
                             await ws.send_json({"t": "pong", "c": j.get("c")}); continue
-                        if j.get("t") == "res":
+                        if t in INPUT_TYPES:
+                            rec["last"] = time.time()
+                        if t == "res":
                             info = await asyncio.get_running_loop().run_in_executor(None, s.apply_res, j)
                             await ws.send_json(info); continue
                         s.handle(j)
@@ -655,8 +794,12 @@ def make_app():
 
     async def upload(req):
         """Receive a file from the viewer into Downloads\\FastDesk on this PC."""
-        if not authed(req):
+        rec = authed(req)
+        if not rec:
             raise web.HTTPUnauthorized()
+        if not origin_ok(req) or not S().get("allow_upload", True):
+            raise web.HTTPForbidden()
+        rec["last"] = time.time()
         name = os.path.basename(req.query.get("name", "file").replace("\\", "/"))
         name = "".join(ch for ch in name if ch not in '<>:"/\\|?*' and ord(ch) >= 32).strip(" .")[:150] or "file"
         if name.split(".")[0].upper() in RESERVED:
@@ -674,14 +817,20 @@ def make_app():
                     if total > limit:
                         raise ValueError("too large")
                     f.write(chunk)
+                    rec["last"] = time.time()
         except Exception:
             try: os.remove(path)
             except OSError: pass
             return web.json_response({"error": "upload failed"}, status=400)
+        try:   # mark as downloaded-from-internet so Windows SmartScreen checks anything that gets run
+            with open(path + ":Zone.Identifier", "w") as z:
+                z.write("[ZoneTransfer]\r\nZoneId=3\r\n")
+        except OSError:
+            pass
         logging.info("upload %s (%d bytes) from %s", path, total, req.remote)
         return web.json_response({"ok": True, "path": path})
 
-    app = web.Application()
+    app = web.Application(middlewares=[guard], client_max_size=1 << 20)
     app.router.add_post("/api/upload", upload)
     app.router.add_get("/", index)
     app.router.add_get("/api/session", session)
@@ -692,6 +841,7 @@ def make_app():
 
 def run_host():
     os.makedirs(DATA, exist_ok=True)
+    _lock_dir(DATA)
     logging.basicConfig(filename=LOG, level=logging.INFO, format="%(asctime)s %(message)s")
     try:
         if os.path.exists(LOG) and os.path.getsize(LOG) > 1_000_000:
@@ -715,7 +865,7 @@ def run_host():
         logging.exception("restore resolution")
     from aiohttp import web
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.load_cert_chain(CRT, KEY)
     # keep the PC awake while hosting (display may still sleep)
     ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)
@@ -747,10 +897,18 @@ def _elevated_netsh(args):
     ps = "Start-Process netsh -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '%s'" % args
     subprocess.run(["powershell", "-NoProfile", "-Command", ps], creationflags=NOWIN, capture_output=True)
 
-def install(password, port=DEFAULT_PORT, firewall=True):
+def install(password, port=DEFAULT_PORT, firewall=True, allow=None):
     import winreg
+    if not pw_ok(password):
+        raise ValueError("Password must be at least 12 characters.")
+    allow = [str(ipaddress.ip_network(a.strip(), strict=False)) for a in (allow or []) if a.strip()]
     _kill_others()
+    os.makedirs(DATA, exist_ok=True)
+    _lock_dir(DATA)
     set_password(password, port)
+    c = load_cfg() or {}
+    c["allow"] = allow
+    save_cfg(c)
     ensure_cert()
     if FROZEN:
         os.makedirs(INSTALL_DIR, exist_ok=True)
@@ -766,7 +924,7 @@ def install(password, port=DEFAULT_PORT, firewall=True):
         winreg.SetValueEx(k, APP, 0, winreg.REG_SZ, cmd)
     if firewall:
         _elevated_netsh("advfirewall firewall delete rule name=%s" % APP)
-        _elevated_netsh("advfirewall firewall add rule name=%s dir=in action=allow protocol=TCP localport=%d profile=any" % (APP, port))
+        _elevated_netsh("advfirewall firewall add rule name=%s dir=in action=allow protocol=TCP localport=%d profile=any%s" % (APP, port, (" remoteip=" + ",".join(allow)) if allow else ""))
     subprocess.Popen(cmd, creationflags=NOWIN | 0x00000008, close_fds=True)
     return [("https://%s:%d" % (ip, port)) for ip in local_ips()] or ["https://localhost:%d" % port]
 
@@ -801,6 +959,9 @@ def _http(url, limit=200 * 1024 * 1024):
         raise ValueError("download too large")
     return data
 
+def release_message(version, exe):
+    return b"FastDesk-release\n" + version.encode() + b"\n" + hashlib.sha256(exe).digest()
+
 def check_update(apply=True):
     """Returns (status, newest_version). Downloads, signature-verifies and installs when apply=True."""
     import base64
@@ -814,12 +975,18 @@ def check_update(apply=True):
     if not FROZEN:
         return "dev-build", newest
     assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
-    if APP + ".exe" not in assets or APP + ".exe.sig" not in assets:
+    if APP + ".exe" not in assets or APP + ".exe.sig2" not in assets:
         return "release-missing-assets", newest
+    for u in (assets[APP + ".exe"], assets[APP + ".exe.sig2"]):
+        if not u.startswith("https://github.com/%s/releases/download/" % REPO):
+            raise ValueError("unexpected download location")
     exe = _http(assets[APP + ".exe"])
-    sig = base64.b64decode(_http(assets[APP + ".exe.sig"], 4096).strip())
-    # Only exes signed by the owner's private key are ever installed.
-    Ed25519PublicKey.from_public_bytes(base64.b64decode(UPDATE_PUBKEY)).verify(sig, exe)
+    sig = base64.b64decode(_http(assets[APP + ".exe.sig2"], 4096).strip())
+    # Only exes signed by the owner's private key are installed, and the signature covers the VERSION too,
+    # so an old (vulnerable) signed build can't be re-labelled as a newer release.
+    Ed25519PublicKey.from_public_bytes(base64.b64decode(UPDATE_PUBKEY)).verify(sig, release_message(newest, exe))
+    if len(exe) < 1_000_000:
+        raise ValueError("implausibly small exe")
     if exe[:2] != b"MZ":
         raise ValueError("not an exe")
     dst = os.path.join(INSTALL_DIR, APP + ".exe")
@@ -923,13 +1090,13 @@ def gui():
 
         def newpw():
             from tkinter import simpledialog
-            p = simpledialog.askstring("Change password", "New password (min 8 chars):", show="*", parent=root)
-            if p and len(p) >= 8:
+            p = simpledialog.askstring("Change password", "New password (min 12 chars):", show="*", parent=root)
+            if p and pw_ok(p):
                 set_password(p); TOKENS.clear()
                 _kill_others(); subprocess.Popen('"%s" --host' % SELF if FROZEN else [sys.executable, SELF, "--host"], creationflags=NOWIN)
                 messagebox.showinfo("FastDesk", "Password changed.")
             elif p:
-                messagebox.showerror("FastDesk", "Password must be at least 8 characters.")
+                messagebox.showerror("FastDesk", "Password must be at least 12 characters.")
         def un():
             if messagebox.askyesno("FastDesk", "Remove FastDesk from this PC?"):
                 uninstall(); root.destroy()
@@ -949,18 +1116,52 @@ def gui():
                     messagebox.showerror("FastDesk", "Update failed:\n%s" % e)
         ttk.Label(f, text="Version " + VERSION, foreground="#888").grid(row=6, column=0, sticky="w")
         ttk.Button(f, text="Check for updates", command=upd).grid(row=6, column=1, sticky="e")
+        def twofa():
+            c = load_cfg() or {}
+            if c.get("totp"):
+                if messagebox.askyesno("FastDesk", "Turn off 2-step login?"):
+                    c.pop("totp", None); save_cfg(c)
+                    messagebox.showinfo("FastDesk", "2-step login is off."); root.destroy()
+                return
+            secret = b32_secret()
+            w = tk.Toplevel(root); w.title("Set up 2-step login"); w.resizable(False, False)
+            fr = ttk.Frame(w, padding=16); fr.grid()
+            ttk.Label(fr, text="Scan with an authenticator app (Google/Microsoft Authenticator, Authy...)", wraplength=300).grid(columnspan=2)
+            try:
+                import qrcode
+                from PIL import ImageTk
+                img = qrcode.make(totp_uri(secret)).convert("RGB").resize((230, 230))
+                w.qr = ImageTk.PhotoImage(img)
+                ttk.Label(fr, image=w.qr).grid(columnspan=2, pady=8)
+            except Exception:
+                pass
+            tx = tk.Text(fr, height=2, width=36, font=("Consolas", 10), wrap="word")
+            tx.insert("1.0", "Or type this key: " + secret); tx.config(state="disabled"); tx.grid(columnspan=2)
+            code = tk.StringVar()
+            ttk.Label(fr, text="Enter the 6-digit code to confirm").grid(row=4, column=0, sticky="w", pady=(10, 0))
+            ttk.Entry(fr, textvariable=code, width=10).grid(row=4, column=1, pady=(10, 0))
+            def confirm():
+                if totp_check(secret, code.get()):
+                    c2 = load_cfg() or {}; c2["totp"] = secret; save_cfg(c2)
+                    messagebox.showinfo("FastDesk", "2-step login is ON. You'll need the code at every login.")
+                    w.destroy(); root.destroy()
+                else:
+                    messagebox.showerror("FastDesk", "That code didn't match. Check your phone's clock and try again.")
+            ttk.Button(fr, text="Turn on", command=confirm).grid(row=5, columnspan=2, pady=10)
+        ttk.Button(f, text="Turn off 2-step login" if cfg.get("totp") else "Set up 2-step login (recommended)",
+                   command=twofa).grid(row=7, columnspan=2, pady=(0, 6), sticky="ew")
         ttk.Button(f, text="Change password", command=newpw).grid(row=5, column=0, pady=14, sticky="w")
         ttk.Button(f, text="Uninstall", command=un).grid(row=5, column=1, pady=14, sticky="e")
     else:
         ttk.Label(f, text="Set a password to lock this PC's remote access.").grid(columnspan=2, sticky="w", pady=(6, 10))
-        pw, pw2, port = tk.StringVar(), tk.StringVar(), tk.StringVar(value=str(DEFAULT_PORT))
-        for i, (lab, var, sh) in enumerate([("Password", pw, "*"), ("Confirm", pw2, "*"), ("Port", port, "")]):
+        pw, pw2, port, allow = tk.StringVar(), tk.StringVar(), tk.StringVar(value=str(DEFAULT_PORT)), tk.StringVar()
+        for i, (lab, var, sh) in enumerate([("Password (12+ chars)", pw, "*"), ("Confirm", pw2, "*"), ("Port", port, ""), ("Only allow IPs (optional)", allow, "")]):
             ttk.Label(f, text=lab).grid(row=2 + i, column=0, sticky="w", pady=3)
             ttk.Entry(f, textvariable=var, show=sh, width=28).grid(row=2 + i, column=1, pady=3)
 
         def go():
-            if len(pw.get()) < 8:
-                return messagebox.showerror("FastDesk", "Password must be at least 8 characters.")
+            if not pw_ok(pw.get()):
+                return messagebox.showerror("FastDesk", "Password must be at least 12 characters.")
             if pw.get() != pw2.get():
                 return messagebox.showerror("FastDesk", "Passwords don't match.")
             try:
@@ -969,14 +1170,19 @@ def gui():
                 return messagebox.showerror("FastDesk", "Port must be 1024-65535.")
             btn.config(state="disabled", text="Installing...")
             root.update()
-            urls = install(pw.get(), p)
+            try:
+                alist = [x for x in allow.get().replace(";", ",").split(",") if x.strip()]
+                urls = install(pw.get(), p, allow=alist)
+            except ValueError as e:
+                btn.config(state="normal", text="Install")
+                return messagebox.showerror("FastDesk", "Check the allowed IPs (e.g. 203.0.113.5 or 10.0.0.0/24):\n%s" % e)
             messagebox.showinfo("FastDesk installed",
                                 "Running now and at every logon.\n\nConnect from any browser:\n" + "\n".join(urls) +
                                 "\n\nThe browser will warn about the self-signed certificate - that's expected.\n"
                                 "Fingerprint:\n" + fingerprint())
             root.destroy()
         btn = ttk.Button(f, text="Install", command=go)
-        btn.grid(row=5, columnspan=2, pady=14)
+        btn.grid(row=6, columnspan=2, pady=14)
     root.mainloop()
 
 # --------------------------------------------------------------------------- web client
@@ -998,7 +1204,7 @@ canvas{background:#000;outline:none;display:block}
 #gh{position:fixed;display:none;pointer-events:none;z-index:3;filter:drop-shadow(0 0 3px #3b6cff)}
 #msg{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#151925ee;border:1px solid #262c3d;border-radius:10px;padding:8px 14px;font-size:13px;display:none;z-index:6}
 </style></head><body>
-<div id=login><form id=lf><h1>FastDesk</h1><input id=pw type=password placeholder=Password autocomplete=current-password autofocus><div id=err></div><button>Connect</button></form></div>
+<div id=login><form id=lf><h1>FastDesk</h1><input id=pw type=password placeholder=Password autocomplete=current-password autofocus><input id=cd inputmode=numeric autocomplete=one-time-code maxlength=8 placeholder="2-step code (if enabled)"><div id=err></div><button>Connect</button></form></div>
 <div id=view><canvas id=cv tabindex=0></canvas></div>
 <svg id=gh width=20 height=24 viewBox="0 0 20 24"><path d="M2 2v18l5-5 4 8 3-1-4-8h7z" fill="#fff" stroke="#000" stroke-width="1.5"/></svg>
 <div id=hot></div>
@@ -1019,17 +1225,17 @@ let ws,W=0,H=0,q=Promise.resolve(),kq=Promise.resolve(),fr=0,lat=0,lastT=perform
 const PRE=[[45,60],[65,40],[85,30]];
 function toast(s,ms=2500){const m=$('#msg');m.textContent=s;m.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>m.style.display='none',ms)}
 async function boot(){const r=await fetch('/api/session');r.ok?start():($('#login').style.display='flex')}
-$('#lf').onsubmit=async e=>{e.preventDefault();const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:$('#pw').value})});
- if(r.ok){$('#pw').value='';quit=false;tries=0;start()}else{$('#err').textContent=(await r.json()).error||'Failed'}};
+$('#lf').onsubmit=async e=>{e.preventDefault();const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:$('#pw').value,code:$('#cd').value})});
+ if(r.ok){$('#pw').value='';$('#cd').value='';quit=false;tries=0;start()}else{$('#err').textContent=(await r.json()).error||'Failed'}};
 function send(o){ws&&ws.readyState==1&&ws.send(JSON.stringify(o))}
 function start(){$('#login').style.display='none';$('#view').style.display='flex';$('#bar').style.display='flex';
  ws=new WebSocket('wss://'+location.host+'/ws');ws.binaryType='arraybuffer';
  ws.onopen=()=>{tries=0;$('#msg').style.display='none';preset();res();cv.focus();pingT=setInterval(()=>send({t:'p',c:performance.now()}),2000)};
  ws.onclose=async e=>{clearInterval(pingT);$('#gh').style.display='none';
-  if(!quit&&e.code!=4000&&tries<30){tries++;toast('Connection lost — reconnecting…',60000);
+  if(!quit&&e.code!=4000&&e.code!=4001&&tries<30){tries++;toast('Connection lost — reconnecting…',60000);
    await new Promise(r=>setTimeout(r,1500));try{const r=await fetch('/api/session');if(r.ok)return start()}catch(_){return ws.onclose(e)}}
   $('#view').style.display='none';$('#bar').style.display='none';$('#login').style.display='flex';
-  $('#err').textContent=e.code==4000?'Session taken over by another viewer.':quit?'':'Disconnected.'};
+  $('#err').textContent=e.code==4000?'Session taken over by another viewer.':e.code==4001?'Signed out after being idle.':quit?'':'Disconnected.'};
  ws.onmessage=m=>{if(typeof m.data=='string'){const j=JSON.parse(m.data);
    if(j.t=='hello'){W=cv.width=j.w;H=cv.height=j.h;fit();const s=$('#mon');s.innerHTML='';j.mons.forEach(x=>s.add(new Option('Monitor '+x.i+' ('+x.w+'×'+x.h+')',x.i)));s.value=j.mon}
    else if(j.t=='pong')lat=Math.round(performance.now()-j.c);
@@ -1084,10 +1290,19 @@ def main():
         run_host()
     elif "--install" in a:
         pw = opt("--password")
-        if not pw or len(pw) < 8:
-            sys.exit("--password (min 8 chars) required")
-        for u in install(pw, int(opt("--port", DEFAULT_PORT))):
+        if not pw_ok(pw):
+            sys.exit("--password (min 12 chars) required")
+        allow = [x for x in (opt("--allow", "") or "").split(",") if x.strip()]
+        for u in install(pw, int(opt("--port", DEFAULT_PORT)), allow=allow):
             print(u)
+    elif "--enable-2fa" in a:
+        c = load_cfg()
+        if not c:
+            sys.exit("install first")
+        c["totp"] = b32_secret(); save_cfg(c)
+        print("Add this to an authenticator app:\n" + totp_uri(c["totp"]) + "\nSecret: " + c["totp"])
+    elif "--disable-2fa" in a:
+        c = load_cfg() or {}; c.pop("totp", None); save_cfg(c)
     elif "--configure" in a:   # config only, no autostart/firewall (dev/testing)
         set_password(opt("--configure"), opt("--port", DEFAULT_PORT)); ensure_cert()
     elif "--version" in a:
