@@ -12,6 +12,16 @@ See [SECURITY.md](SECURITY.md) for how it is protected.
 
 Silent install: `FastDesk.exe --install --password "<12+ chars>" --port 8443 --allow 203.0.113.5`
 
+## Copying files and text
+- **Text** copied on either side shows up on the other (browser asks for clipboard permission once).
+- **Files to the remote PC:** copy a file on your PC and press Ctrl+V in the viewer, or drag files onto the screen,
+  or use *Send file*. They're saved in `Downloads\FastDesk` on the remote PC and put on its clipboard, so Ctrl+V in
+  a folder there pastes them. Folders can't be sent (zip them first).
+- **Files from the remote PC:** copy files or folders there (Ctrl+C in Explorer). A *Download* prompt appears in
+  the viewer; one file downloads as is, anything else as a zip. Limit 2 GB / 20,000 files per copy.
+- Turn off with `"allow_upload": false` (to the PC) and/or `"allow_download": false` (from the PC) in
+  `%LOCALAPPDATA%\FastDesk\config.json`.
+
 ## Updates
 Installed hosts check the latest GitHub Release at startup and every 6 hours (tray icon: *Check for updates*).
 A release must contain `FastDesk-win.exe` and `FastDesk-win.exe.sig2`. Hosts refuse anything whose

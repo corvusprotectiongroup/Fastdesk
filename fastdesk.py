@@ -16,7 +16,7 @@ import threading, subprocess, ipaddress, datetime, shutil, logging
 from concurrent.futures import ThreadPoolExecutor
 
 APP = "FastDesk"
-VERSION = "1.5.1"
+VERSION = "1.6.0"
 REPO = "corvusprotectiongroup/Fastdesk"
 ASSET = "FastDesk-win.exe"   # release asset name (+ ".sig2" signature)
 # Ed25519 public key; releases must be signed with the matching private key (see release.ps1)
@@ -317,6 +317,130 @@ def clip_set(text):
     finally:
         user32.CloseClipboard()
 
+# ---- files on the clipboard (copy/paste of files between the viewer and this PC)
+DL_LIMIT = 2 << 30            # biggest thing the viewer may pull from this PC in one go
+DL_MAX_FILES = 20000
+OFFERS = {}                   # offer id -> {"paths", "ip", "t"}: files the user copied on this PC
+
+def upload_dir():
+    return os.path.join(os.path.expanduser("~"), "Downloads", "FastDesk")
+
+def clip_files_get():
+    """Paths of files/folders currently copied in Explorer (CF_HDROP), or []."""
+    _clip_api()
+    sh = ctypes.windll.shell32
+    sh.DragQueryFileW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_uint]
+    sh.DragQueryFileW.restype = ctypes.c_uint
+    user32.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
+    if not user32.IsClipboardFormatAvailable(15) or not _open_clip():
+        return []
+    try:
+        h = user32.GetClipboardData(15)
+        if not h:
+            return []
+        out = []
+        for i in range(min(sh.DragQueryFileW(h, 0xFFFFFFFF, None, 0), 5000)):
+            n = sh.DragQueryFileW(h, i, None, 0)
+            buf = ctypes.create_unicode_buffer(n + 1)
+            sh.DragQueryFileW(h, i, buf, n + 1)
+            out.append(buf.value)
+        return out
+    finally:
+        user32.CloseClipboard()
+
+def clip_files_set(paths):
+    """Put files on this PC's clipboard so Ctrl+V in Explorer pastes (copies) them."""
+    k = _clip_api()
+    user32.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
+    user32.RegisterClipboardFormatW.restype = ctypes.c_uint
+    data = struct.pack("<IiiII", 20, 0, 0, 0, 1) + ("\0".join(paths) + "\0\0").encode("utf-16-le")
+    h = k.GlobalAlloc(0x0042, len(data))
+    p = k.GlobalLock(h); ctypes.memmove(p, data, len(data)); k.GlobalUnlock(h)
+    eff = k.GlobalAlloc(0x0042, 4)
+    p = k.GlobalLock(eff); ctypes.c_uint32.from_address(p).value = 1; k.GlobalUnlock(eff)   # DROPEFFECT_COPY
+    if not _open_clip():
+        return False
+    try:
+        user32.EmptyClipboard()
+        user32.SetClipboardData(15, h)
+        user32.SetClipboardData(user32.RegisterClipboardFormatW("Preferred DropEffect"), eff)
+        return True
+    finally:
+        user32.CloseClipboard()
+
+def build_offer(paths):
+    """Size up what was copied. None if it is too big to hand over."""
+    items, total, count = [], 0, 0
+    for p in paths:
+        p = os.path.abspath(p)
+        try:
+            if os.path.isfile(p):
+                items.append(p); total += os.path.getsize(p); count += 1
+            elif os.path.isdir(p):
+                items.append(p)
+                for root, _dirs, files in os.walk(p):
+                    for f in files:
+                        fp = os.path.join(root, f)
+                        if os.path.islink(fp):
+                            continue
+                        try:
+                            total += os.path.getsize(fp)
+                        except OSError:
+                            pass
+                        count += 1
+                        if count > DL_MAX_FILES or total > DL_LIMIT:
+                            return None
+        except OSError:
+            continue
+        if count > DL_MAX_FILES or total > DL_LIMIT:
+            return None
+    return {"paths": items, "n": len(items), "size": total} if items else None
+
+def make_zip(paths):
+    import zipfile, tempfile
+    for f in os.listdir(DATA):                       # sweep leftovers from interrupted downloads
+        if f.startswith("fd-") and f.endswith(".zip"):
+            try:
+                if time.time() - os.path.getmtime(os.path.join(DATA, f)) > 3600:
+                    os.remove(os.path.join(DATA, f))
+            except OSError:
+                pass
+    fd, tmp = tempfile.mkstemp(prefix="fd-", suffix=".zip", dir=DATA)
+    os.close(fd)
+    used = set()
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True) as z:
+        for p in paths:
+            base = os.path.basename(p.rstrip("\\/")) or "item"
+            nm, i = base, 1
+            while nm in used:
+                nm = "%s (%d)" % (base, i); i += 1
+            used.add(nm)
+            if os.path.isdir(p):
+                for root, dirs, files in os.walk(p):
+                    rel = os.path.relpath(root, p)
+                    arc = nm if rel == "." else nm + "/" + rel.replace("\\", "/")
+                    if not files and not dirs:
+                        z.writestr(arc + "/", "")
+                    for f in files:
+                        fp = os.path.join(root, f)
+                        if os.path.islink(fp):
+                            continue
+                        try:
+                            z.write(fp, arc + "/" + f)
+                        except OSError:
+                            pass
+            else:
+                try:
+                    z.write(p, nm)
+                except OSError:
+                    pass
+    return tmp
+
+def _cd(name):
+    from urllib.parse import quote
+    fb = "".join(c if 32 <= ord(c) < 127 and c not in '"\\;' else "_" for c in name) or "file"
+    return "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (fb, quote(name, safe=""))
+
 class DEVMODEW(ctypes.Structure):
     _fields_ = [("dmDeviceName", ctypes.c_wchar * 32), ("dmSpecVersion", ctypes.c_ushort),
                 ("dmDriverVersion", ctypes.c_ushort), ("dmSize", ctypes.c_ushort),
@@ -530,12 +654,33 @@ class Session:
                 seq = user32.GetClipboardSequenceNumber()
                 if seq != self.clip_seq:
                     self.clip_seq = seq
-                    txt = clip_get()
-                    if txt:
-                        await self.ws.send_json({"t": "clip", "s": txt[:200_000]})
+                    files = clip_files_get()
+                    if files:
+                        if S().get("allow_download", True):
+                            await self.offer_files(files)
+                    else:
+                        txt = clip_get()
+                        if txt:
+                            await self.ws.send_json({"t": "clip", "s": txt[:200_000]})
             except Exception:
                 logging.exception("cursor pump")
             await asyncio.sleep(0.016)
+
+    async def offer_files(self, paths):
+        """The user copied files on this PC: tell the viewer so it can offer a download."""
+        off = await asyncio.get_running_loop().run_in_executor(None, build_offer, paths)
+        if off is None:
+            await self.ws.send_json({"t": "files", "err": "Too big to download (limit 2 GB or 20,000 files)."})
+            return
+        now = time.time()
+        for k in [k for k, v in OFFERS.items() if now - v["t"] > 3600]:
+            OFFERS.pop(k, None)
+        while len(OFFERS) >= 8:
+            OFFERS.pop(next(iter(OFFERS)))
+        oid = secrets.token_urlsafe(12)
+        OFFERS[oid] = {"paths": off["paths"], "ip": (self.rec or {}).get("ip"), "t": now}
+        names = [os.path.basename(p.rstrip("\\/")) or p for p in off["paths"]]
+        await self.ws.send_json({"t": "files", "id": oid, "n": off["n"], "name": names[0][:120], "size": off["size"]})
 
     def abs_xy(self, nx, ny):
         l, t, w, h = self.geom
@@ -575,6 +720,19 @@ class Session:
         elif t == "setclip":
             clip_set(str(j.get("s", ""))[:200_000])
             self.clip_seq = user32.GetClipboardSequenceNumber()
+        elif t == "clipfiles":             # files the viewer just uploaded -> this PC's file clipboard
+            if not S().get("allow_upload", True):
+                return
+            folder, paths = upload_dir(), []
+            for n in list(j.get("names", []))[:200]:
+                n = str(n)
+                if not n or n in (".", "..") or ":" in n or n != os.path.basename(n):
+                    continue               # bare names inside the upload folder only, never other paths
+                fp = os.path.join(folder, n)
+                if os.path.isfile(fp):
+                    paths.append(fp)
+            if paths and clip_files_set(paths):
+                self.clip_seq = user32.GetClipboardSequenceNumber()
 
     def apply_res(self, j):
         """Runs in a worker thread (display changes can take a second or two)."""
@@ -613,7 +771,7 @@ GFAIL = collections.deque()   # recent failed logins from anywhere (global break
 ACTIVE = {"ws": None}
 SESSION_MAX = 8 * 3600
 COOKIE = "__Host-fd"          # __Host- prefix: browser only accepts it Secure, Path=/, no Domain
-INPUT_TYPES = {"m", "b", "w", "k", "text", "combo", "setclip", "mon", "res"}
+INPUT_TYPES = {"m", "b", "w", "k", "text", "combo", "setclip", "clipfiles", "mon", "res"}
 
 _SC = {"t": 0.0, "c": {}}
 def S():
@@ -665,15 +823,7 @@ def make_app():
         org = req.headers.get("Origin")
         return bool(org) and org.split("://", 1)[-1] == req.headers.get("Host")
 
-    @web.middleware
-    async def guard(req, handler):
-        if not ip_allowed(req.remote):
-            return web.Response(status=403)
-        try:
-            resp = await handler(req)
-        except web.HTTPException as e:
-            resp = e
-        h = resp.headers
+    def sec_headers(h):
         h["Server"] = "web"          # don't advertise Python/aiohttp and their versions
         h["Strict-Transport-Security"] = "max-age=31536000"
         h["X-Content-Type-Options"] = "nosniff"
@@ -683,6 +833,16 @@ def make_app():
         h["Cross-Origin-Resource-Policy"] = "same-origin"
         h["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
         h["Cache-Control"] = "no-store"
+
+    @web.middleware
+    async def guard(req, handler):
+        if not ip_allowed(req.remote):
+            return web.Response(status=403)
+        try:
+            resp = await handler(req)
+        except web.HTTPException as e:
+            resp = e
+        sec_headers(resp.headers)
         return resp
 
     async def index(req):
@@ -895,6 +1055,46 @@ def make_app():
             logging.info("viewer disconnected")
         return ws
 
+    async def download(req):
+        """Hand the viewer files the user copied on this PC (single file as is, anything else as a zip)."""
+        rec = authed(req)
+        if not rec:
+            raise web.HTTPUnauthorized()
+        if req.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none") or not S().get("allow_download", True):
+            raise web.HTTPForbidden()
+        o = OFFERS.get(req.query.get("id", ""))
+        if not o or o["ip"] != rec["ip"] or time.time() - o["t"] > 3600:
+            raise web.HTTPNotFound()
+        paths = [p for p in o["paths"] if os.path.exists(p)]
+        if not paths:
+            raise web.HTTPNotFound()
+        rec["last"] = time.time()
+        loop = asyncio.get_running_loop()
+        if len(paths) == 1 and os.path.isfile(paths[0]):
+            logging.info("download %s to %s", paths[0], req.remote)
+            return web.FileResponse(paths[0], headers={"Content-Disposition": _cd(os.path.basename(paths[0]))})
+        tmp = await loop.run_in_executor(None, make_zip, paths)
+        zname = (os.path.basename(paths[0].rstrip("\\/")) or "FastDesk") + ".zip" if len(paths) == 1 else "FastDesk-files.zip"
+        resp = web.StreamResponse(headers={"Content-Type": "application/zip", "Content-Disposition": _cd(zname),
+                                           "Content-Length": str(os.path.getsize(tmp))})
+        sec_headers(resp.headers)
+        logging.info("download zip of %d item(s) to %s", len(paths), req.remote)
+        try:
+            await resp.prepare(req)
+            with open(tmp, "rb") as f:
+                while True:
+                    chunk = await loop.run_in_executor(None, f.read, 1 << 20)
+                    if not chunk:
+                        break
+                    await resp.write(chunk)
+                    rec["last"] = time.time()
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        return resp
+
     RESERVED = {"CON", "PRN", "AUX", "NUL"} | {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)}
 
     async def upload(req):
@@ -909,7 +1109,7 @@ def make_app():
         name = "".join(ch for ch in name if ch not in '<>:"/\\|?*' and ord(ch) >= 32).strip(" .")[:150] or "file"
         if name.split(".")[0].upper() in RESERVED:
             name = "_" + name
-        folder = os.path.join(os.path.expanduser("~"), "Downloads", "FastDesk")
+        folder = upload_dir()
         os.makedirs(folder, exist_ok=True)
         base, ext = os.path.splitext(name); path = os.path.join(folder, name); n = 1
         while os.path.exists(path):
@@ -933,10 +1133,11 @@ def make_app():
         except OSError:
             pass
         logging.info("upload %s (%d bytes) from %s", path, total, req.remote)
-        return web.json_response({"ok": True, "path": path})
+        return web.json_response({"ok": True, "path": path, "name": os.path.basename(path)})
 
     app = web.Application(middlewares=[guard], client_max_size=1 << 20)
     app.router.add_post("/api/upload", upload)
+    app.router.add_get("/api/download", download)
     app.router.add_get("/", index)
     app.router.add_get("/app.js", appjs)
     app.router.add_get("/api/session", session)
@@ -1463,7 +1664,8 @@ canvas{background:#000;outline:none;display:block}
 #m2{display:none;position:fixed;inset:0;background:#000b;z-index:9;align-items:center;justify-content:center}
 #m2 .box{background:#151925;border:1px solid #262c3d;border-radius:14px;padding:24px;width:350px;display:flex;flex-direction:column;gap:12px}
 #m2q{display:none;width:230px;height:230px;align-self:center;background:#fff;border-radius:8px;image-rendering:pixelated}
-#m2e{color:#ff7b7b;font-size:13px;min-height:1.2em}#m2t{font-size:14px;color:#c5cadb;word-break:break-all}</style>`);
+#m2e{color:#ff7b7b;font-size:13px;min-height:1.2em}#m2t{font-size:14px;color:#c5cadb;word-break:break-all}
+#dl{position:fixed;left:50%;bottom:64px;transform:translateX(-50%);display:none;align-items:center;gap:10px;background:#151925f2;border:1px solid #262c3d;border-radius:12px;padding:10px 12px;font-size:13px;z-index:7;max-width:92vw}#dlt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:50vw}#dl button{padding:6px 12px;font-size:13px}</style>`);
 document.body.insertAdjacentHTML('beforeend',`<div id=view><canvas id=cv tabindex=0></canvas></div>
 <svg id=gh width=20 height=24 viewBox="0 0 20 24"><path d="M2 2v18l5-5 4 8 3-1-4-8h7z" fill="#fff" stroke="#000" stroke-width="1.5"/></svg>
 <div id=hot></div>
@@ -1475,12 +1677,13 @@ document.body.insertAdjacentHTML('beforeend',`<div id=view><canvas id=cv tabinde
 <option value='["MetaLeft"]'>Windows key</option><option value='["MetaLeft","KeyR"]'>Win + R</option><option value='["MetaLeft","KeyE"]'>Win + E</option>
 <option value='["MetaLeft","KeyD"]'>Win + D</option><option value='["MetaLeft","KeyTab"]'>Win + Tab</option><option value='["AltLeft","Tab"]'>Alt + Tab</option>
 <option value='["AltLeft","F4"]'>Alt + F4</option><option value='["ControlLeft","ShiftLeft","Escape"]'>Task Manager</option><option value='["MetaLeft","KeyV"]'>Win + V</option></select>
-<button class=g id=tx>Type text</button><button class=g id=up>Send file</button><input type=file id=fi style=display:none><button class=g id=tf>2-step</button>
+<button class=g id=tx>Type text</button><button class=g id=up>Send file</button><input type=file id=fi multiple style=display:none><button class=g id=tf>2-step</button>
 <button class=g id=fs>Fullscreen</button><button class=g id=dc>Disconnect</button><span id=st></span></div>
 <div id=m2><div class=box><h1 style="font-size:18px">2-step login</h1><div id=m2t></div>
 <img id=m2q alt="QR code"><input id=m2p type=password placeholder=Password><input id=m2c inputmode=numeric maxlength=8 placeholder="6-digit code">
 <div id=m2e></div><div style="display:flex;gap:8px"><button id=m2b style="flex:1">Continue</button><button class=g id=m2x>Close</button></div></div></div>
-<div id=msg></div>`);
+<div id=msg></div>
+<div id=dl><span id=dlt></span><button id=dlb>Download</button><button class=g id=dlx>&times;</button></div>`);
 const cv=$('#cv'),g=cv.getContext('2d');
 let ws,W=0,H=0,q=Promise.resolve(),kq=Promise.resolve(),fr=0,lat=0,lastT=performance.now(),pingT,tries=0,quit=false,over=false,L={x:0,y:0,t:0},rc=null;
 const PRE=[[45,60],[65,40],[85,30]];
@@ -1499,6 +1702,7 @@ function start(){$('#login').style.display='none';$('#view').style.display='flex
    else if(j.t=='pong')lat=Math.round(performance.now()-j.c);
    else if(j.t=='c')cursor(j);
    else if(j.t=='resinfo'&&j.mode=='host'){if(j.ok)toast('Host screen is now '+j.w+'×'+j.h);else toast('This PC can\'t do '+j.w+'×'+j.h+'. Available: '+j.modes.join(', '),9000)}
+   else if(j.t=='files')offer(j)
    else if(j.t=='clip'&&navigator.clipboard)navigator.clipboard.writeText(j.s).catch(()=>{})}
   else{const b=m.data;q=q.then(()=>frame(b))}}}
 function cursor(j){rc=j;cv.style.cursor=j.s;const r=cv.getBoundingClientRect(),gh=$('#gh');
@@ -1518,11 +1722,33 @@ $('#ks').onchange=e=>{if(e.target.value)send({t:'combo',c:JSON.parse(e.target.va
 $('#tx').onclick=()=>{const s=prompt('Text to type on the remote PC:');if(s)send({t:'text',s});cv.focus()};
 $('#fs').onclick=async()=>{await document.documentElement.requestFullscreen();try{await navigator.keyboard.lock()}catch(e){};cv.focus()};
 $('#dc').onclick=async()=>{quit=true;await fetch('/api/logout',{method:'POST'});ws.close();location.reload()};
+const down=new Set();let dlid=null,dlT=null;
+function fmt(n){if(n==null)return'';const u=['B','KB','MB','GB'];let i=0;while(n>=1024&&i<3){n/=1024;i++}return(i?n.toFixed(n<10?1:0):n)+' '+u[i]}
+function upFile(f,i,n){return new Promise(res=>{const x=new XMLHttpRequest();x.open('POST','/api/upload?name='+encodeURIComponent(f.name||'file'));
+ x.upload.onprogress=p=>toast('Sending '+(n>1?'('+(i+1)+'/'+n+') ':'')+(f.name||'file')+' '+Math.round(p.loaded*100/Math.max(1,p.total))+'%',60000);
+ x.onload=()=>{if(x.status==403)return res('off');try{const j=JSON.parse(x.responseText);res(j.ok?(j.name||String(j.path).split('\\').pop()):null)}catch(_){res(null)}};x.onerror=()=>res(null);x.send(f)})}
+async function sendFiles(list,paste){list=[...list].filter(Boolean);if(!list.length)return;const names=[];let bad=0;
+ for(let i=0;i<list.length;i++){const r=await upFile(list[i],i,list.length);if(r==='off'){toast('File transfer is turned off on this PC.',6000);return}if(r)names.push(r);else bad++}
+ if(!names.length){toast('Could not send that. Folders can\'t be sent: zip them first.',7000);return}
+ send({t:'clipfiles',names});
+ if(paste){if(down.has('ControlLeft')||down.has('ControlRight')){send({t:'k',c:'KeyV',d:1});send({t:'k',c:'KeyV',d:0})}else send({t:'combo',c:['ControlLeft','KeyV']});
+  toast(names.length>1?'Pasted '+names.length+' files':'Pasted '+names[0],4000)}
+ else toast(names.length+(names.length>1?' files':' file')+' copied to the remote PC. Press Ctrl+V in a folder there.'+(bad?' ('+bad+' could not be sent)':''),8000)}
+function offer(j){if(j.err){toast(j.err,7000);return}dlid=j.id;
+ $('#dlt').textContent=(j.n==1&&j.name?j.name:j.n+' items')+' copied on the remote PC'+(j.size?' ('+fmt(j.size)+')':'');
+ $('#dl').style.display='flex';clearTimeout(dlT);dlT=setTimeout(()=>$('#dl').style.display='none',60000)}
+$('#dlb').onclick=()=>{if(!dlid)return;const a=document.createElement('a');a.href='/api/download?id='+encodeURIComponent(dlid);a.rel='noopener';document.body.appendChild(a);a.click();a.remove();$('#dl').style.display='none'};
+$('#dlx').onclick=()=>$('#dl').style.display='none';
 $('#up').onclick=()=>$('#fi').click();
-$('#fi').onchange=e=>{const f=e.target.files[0];if(!f)return;const x=new XMLHttpRequest();x.open('POST','/api/upload?name='+encodeURIComponent(f.name));
- x.upload.onprogress=p=>toast('Uploading '+f.name+' '+Math.round(p.loaded*100/p.total)+'%',60000);
- x.onload=()=>{try{const j=JSON.parse(x.responseText);toast(j.ok?'Saved on remote PC: '+j.path:'Upload failed',6000)}catch(_){toast('Upload failed')}};x.onerror=()=>toast('Upload failed');
- x.send(f);e.target.value=''};
+$('#fi').onchange=e=>{const l=[...e.target.files];e.target.value='';sendFiles(l,false)};
+cv.addEventListener('dragover',e=>{e.preventDefault();e.dataTransfer.dropEffect='copy'});
+cv.addEventListener('drop',e=>{e.preventDefault();const files=[],dirs=[];
+ [...e.dataTransfer.items].forEach(it=>{const en=it.webkitGetAsEntry&&it.webkitGetAsEntry();if(en&&en.isDirectory)dirs.push(en.name);else{const f=it.getAsFile();if(f)files.push(f)}});
+ if(dirs.length)toast('Folders can\'t be sent (zip them first): '+dirs.join(', '),7000);
+ if(files.length)sendFiles(files,false)});
+addEventListener('paste',e=>{if(document.activeElement!==cv)return;e.preventDefault();const cd=e.clipboardData;if(!cd)return;
+ if(cd.files&&cd.files.length){sendFiles(cd.files,true);return}
+ const t=cd.getData('text/plain');if(t)send({t:'setclip',s:t});send({t:'k',c:'KeyV',d:1});send({t:'k',c:'KeyV',d:0})},true);
 const pos=e=>{const r=cv.getBoundingClientRect();return{x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height}};
 let mv=null;cv.addEventListener('pointermove',e=>{mv=pos(e);L={...mv,t:performance.now()};if(!mv.raf){mv.raf=1;requestAnimationFrame(()=>{if(mv){send({t:'m',x:mv.x,y:mv.y});mv=null}})}});
 cv.addEventListener('pointerenter',()=>{over=true;$('#gh').style.display='none'});cv.addEventListener('pointerleave',()=>{over=false;if(rc)cursor(rc)});
@@ -1530,11 +1756,12 @@ cv.addEventListener('pointerdown',e=>{cv.setPointerCapture(e.pointerId);cv.focus
 cv.addEventListener('pointerup',e=>{send({t:'b',b:e.button,d:0,...pos(e)});e.preventDefault()});
 cv.addEventListener('wheel',e=>{send({t:'w',dx:e.deltaX*(e.deltaMode?40:1),dy:e.deltaY*(e.deltaMode?40:1)});e.preventDefault()},{passive:false});
 cv.addEventListener('contextmenu',e=>e.preventDefault());
-function key(d){return e=>{if(document.activeElement!==cv)return;e.preventDefault();const m={t:'k',c:e.code,d:d};
- if(d&&e.ctrlKey&&e.code=='KeyV'&&navigator.clipboard&&navigator.clipboard.readText)kq=kq.then(async()=>{try{send({t:'setclip',s:await navigator.clipboard.readText()})}catch(_){}send(m)});
- else kq=kq.then(()=>send(m))}}
+function key(d){return e=>{if(document.activeElement!==cv)return;
+ if(d)down.add(e.code);else down.delete(e.code);
+ if(e.ctrlKey&&e.code=='KeyV'&&!e.altKey)return;
+ e.preventDefault();kq=kq.then(()=>send({t:'k',c:e.code,d:d}))}}
 addEventListener('keydown',key(1),true);addEventListener('keyup',key(0),true);
-cv.addEventListener('blur',()=>{for(const c of ['ControlLeft','ControlRight','ShiftLeft','ShiftRight','AltLeft','AltRight','MetaLeft','MetaRight'])send({t:'k',c,d:0})});
+cv.addEventListener('blur',()=>{down.clear();for(const c of ['ControlLeft','ControlRight','ShiftLeft','ShiftRight','AltLeft','AltRight','MetaLeft','MetaRight'])send({t:'k',c,d:0})});
 let m2s='start';
 async function api(p,b){const r=await fetch(p,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b||{})});return[r.ok,await r.json().catch(()=>({}))]}
 function m2open(en){$('#m2').style.display='flex';$('#m2e').textContent='';$('#m2q').style.display='none';$('#m2p').value='';$('#m2c').value='';$('#m2p').style.display='';
