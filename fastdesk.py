@@ -16,7 +16,7 @@ import threading, subprocess, ipaddress, datetime, shutil, logging
 from concurrent.futures import ThreadPoolExecutor
 
 APP = "FastDesk"
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 REPO = "corvusprotectiongroup/Fastdesk"
 ASSET = "FastDesk-win.exe"   # release asset name (+ ".sig2" signature)
 # Ed25519 public key; releases must be signed with the matching private key (see release.ps1)
@@ -182,15 +182,93 @@ class _U(ctypes.Union):
 class INPUT(ctypes.Structure):
     _fields_ = [("type", ctypes.c_ulong), ("u", _U)]
 
+# Did Windows accept our input? Per channel [seq of last success, seq of last failure]; a counter, not clock time.
+INPUT_ERR = {"n": 0, "code": 0, "t": 0.0, "seq": 0, "send": [0, 0], "move": [0, 0]}
+_u32e = ctypes.WinDLL("user32", use_last_error=True) if os.name == "nt" else None
+
+def _input_result(ok, ch="send"):
+    INPUT_ERR["seq"] += 1
+    INPUT_ERR[ch][0 if ok else 1] = INPUT_ERR["seq"]
+    if not ok:
+        INPUT_ERR["n"] += 1; INPUT_ERR["code"] = ctypes.get_last_error(); INPUT_ERR["t"] = time.time()
+
+def input_blocked(now):
+    """True if the latest mouse-move or click/keyboard event was rejected by Windows in the last 10 seconds."""
+    return now - INPUT_ERR["t"] < 10 and any(INPUT_ERR[c][1] > INPUT_ERR[c][0] for c in ("send", "move"))
+
 def _send(inp):
-    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+    _input_result(_u32e.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)) == 1)
 
 MOUSE_FLAGS = {  # button -> (down, up)
     0: (0x0002, 0x0004), 1: (0x0020, 0x0040), 2: (0x0008, 0x0010),
 }
 
 def mouse_move(x, y):
-    user32.SetCursorPos(int(x), int(y))
+    _input_result(bool(_u32e.SetCursorPos(int(x), int(y))), "move")
+
+def _token_elevated(hproc):
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    adv.OpenProcessToken.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_void_p)]
+    adv.GetTokenInformation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    tok = ctypes.c_void_p()
+    if not adv.OpenProcessToken(hproc, 8, ctypes.byref(tok)):
+        return None
+    try:
+        el, ret = ctypes.c_ulong(0), ctypes.c_ulong(0)
+        if adv.GetTokenInformation(tok, 20, ctypes.byref(el), 4, ctypes.byref(ret)):    # TokenElevation
+            return bool(el.value)
+        return None
+    finally:
+        k.CloseHandle(tok)
+
+_SELF_ELEV = {"v": None}
+
+def input_problem():
+    """Why Windows would ignore our mouse/keyboard right now: 'locked', 'admin', or None if nothing is wrong."""
+    try:
+        u = _u32e
+        u.OpenInputDesktop.restype = ctypes.c_void_p
+        u.OpenInputDesktop.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        u.CloseDesktop.argtypes = [ctypes.c_void_p]
+        u.GetUserObjectInformationW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
+        d = u.OpenInputDesktop(0, False, 0x0100)
+        if not d:
+            return "locked"                       # lock screen / UAC prompt / signed-out session
+        try:
+            buf = ctypes.create_unicode_buffer(64); n = ctypes.c_ulong(0)
+            if u.GetUserObjectInformationW(d, 2, buf, ctypes.sizeof(buf), ctypes.byref(n)) and buf.value.lower() != "default":
+                return "locked"
+        finally:
+            u.CloseDesktop(d)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.OpenProcess.restype = ctypes.c_void_p
+        k.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        if _SELF_ELEV["v"] is None:
+            _SELF_ELEV["v"] = bool(_token_elevated(k.GetCurrentProcess()))
+        if _SELF_ELEV["v"]:
+            return None                           # we are admin ourselves: UIPI is not in the way
+        u.GetForegroundWindow.restype = ctypes.c_void_p
+        u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        hw = u.GetForegroundWindow()
+        if not hw:
+            return None
+        pid = ctypes.c_ulong(0)
+        u.GetWindowThreadProcessId(hw, ctypes.byref(pid))
+        if not pid.value or pid.value == os.getpid():
+            return None
+        hp = k.OpenProcess(0x1000, False, pid.value)          # PROCESS_QUERY_LIMITED_INFORMATION
+        if not hp:
+            return "admin" if ctypes.get_last_error() == 5 else None
+        try:
+            return "admin" if _token_elevated(hp) else None
+        finally:
+            k.CloseHandle(hp)
+    except Exception:
+        return None
 
 def mouse_button(btn, down):
     d, u = MOUSE_FLAGS.get(btn, MOUSE_FLAGS[0])
@@ -527,6 +605,9 @@ class Session:
         self.clip_seq = 0
         self.reset_cap = False
         self.rec = None
+        self.diag = None                  # last input problem reported to the viewer
+        self.last_diag = 0.0
+        self.nmon = None                  # monitor count last seen (virtual displays can come and go)
 
     # ---- worker thread
     def _jpeg(self, a, q):
@@ -539,6 +620,11 @@ class Session:
     def _step(self):
         import numpy as np, mss
         from PIL import Image
+        nm = user32.GetSystemMetrics(80)  # SM_CMONITORS
+        if self.nmon is None:
+            self.nmon = nm
+        elif nm != self.nmon:             # a monitor was added or removed: mss caches the list, so refresh it
+            self.nmon = nm; self.reset_cap = True; self.force_full = True
         if self.reset_cap:                # monitor layout changed: mss caches it, so recreate
             self.reset_cap = False
             try:
@@ -549,7 +635,9 @@ class Session:
         if self.cap is None:
             self.cap = mss.mss()
         mons = self.cap.monitors
-        m = mons[self.mon] if 0 < self.mon < len(mons) else mons[1]
+        if not 0 < self.mon < len(mons):
+            self.mon = 1                  # the monitor that was selected is gone
+        m = mons[self.mon]
         shot = self.cap.grab(m)
         nw, nh = shot.width, shot.height
         self.geom = (m["left"], m["top"], nw, nh)
@@ -624,8 +712,8 @@ class Session:
                 await asyncio.sleep(0.5); continue
             if res:
                 pkt, info = res
-                if info[:3] != self.sent_size:
-                    self.sent_size = info[:3]
+                if info[:4] != self.sent_size:
+                    self.sent_size = info[:4]
                     await self.ws.send_json({"t": "hello", "w": info[0], "h": info[1], "mon": info[2],
                                              "mons": info[4]})
                 self.inflight += 1
@@ -651,6 +739,16 @@ class Session:
                     if cur != last:
                         last = cur
                         await self.ws.send_json({"t": "c", "x": cur[0], "y": cur[1], "s": cur[2]})
+                now = time.time()
+                if now - self.last_diag > 1.5:
+                    self.last_diag = now
+                    why = input_problem()
+                    if not why and input_blocked(now):
+                        why = "blocked"
+                    if why != self.diag:
+                        self.diag = why
+                        logging.warning("input status: %s (failed input calls=%d, last error=%d)", why or "ok", INPUT_ERR["n"], INPUT_ERR["code"])
+                        await self.ws.send_json({"t": "inputinfo", "why": why, "err": INPUT_ERR["code"]})
                 seq = user32.GetClipboardSequenceNumber()
                 if seq != self.clip_seq:
                     self.clip_seq = seq
@@ -1665,7 +1763,8 @@ canvas{background:#000;outline:none;display:block}
 #m2 .box{background:#151925;border:1px solid #262c3d;border-radius:14px;padding:24px;width:350px;display:flex;flex-direction:column;gap:12px}
 #m2q{display:none;width:230px;height:230px;align-self:center;background:#fff;border-radius:8px;image-rendering:pixelated}
 #m2e{color:#ff7b7b;font-size:13px;min-height:1.2em}#m2t{font-size:14px;color:#c5cadb;word-break:break-all}
-#dl{position:fixed;left:50%;bottom:64px;transform:translateX(-50%);display:none;align-items:center;gap:10px;background:#151925f2;border:1px solid #262c3d;border-radius:12px;padding:10px 12px;font-size:13px;z-index:7;max-width:92vw}#dlt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:50vw}#dl button{padding:6px 12px;font-size:13px}</style>`);
+#dl{position:fixed;left:50%;bottom:64px;transform:translateX(-50%);display:none;align-items:center;gap:10px;background:#151925f2;border:1px solid #262c3d;border-radius:12px;padding:10px 12px;font-size:13px;z-index:7;max-width:92vw}#ib{position:fixed;top:10px;left:50%;transform:translateX(-50%);display:none;max-width:min(560px,92vw);background:#3a1d1d;border:1px solid #7a2e2e;color:#ffd3d3;border-radius:10px;padding:9px 14px;font-size:13px;z-index:8;text-align:center;line-height:1.4}
+#dlt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:50vw}#dl button{padding:6px 12px;font-size:13px}</style>`);
 document.body.insertAdjacentHTML('beforeend',`<div id=view><canvas id=cv tabindex=0></canvas></div>
 <svg id=gh width=20 height=24 viewBox="0 0 20 24"><path d="M2 2v18l5-5 4 8 3-1-4-8h7z" fill="#fff" stroke="#000" stroke-width="1.5"/></svg>
 <div id=hot></div>
@@ -1682,6 +1781,7 @@ document.body.insertAdjacentHTML('beforeend',`<div id=view><canvas id=cv tabinde
 <div id=m2><div class=box><h1 style="font-size:18px">2-step login</h1><div id=m2t></div>
 <img id=m2q alt="QR code"><input id=m2p type=password placeholder=Password><input id=m2c inputmode=numeric maxlength=8 placeholder="6-digit code">
 <div id=m2e></div><div style="display:flex;gap:8px"><button id=m2b style="flex:1">Continue</button><button class=g id=m2x>Close</button></div></div></div>
+<div id=ib></div>
 <div id=msg></div>
 <div id=dl><span id=dlt></span><button id=dlb>Download</button><button class=g id=dlx>&times;</button></div>`);
 const cv=$('#cv'),g=cv.getContext('2d');
@@ -1702,6 +1802,7 @@ function start(){$('#login').style.display='none';$('#view').style.display='flex
    else if(j.t=='pong')lat=Math.round(performance.now()-j.c);
    else if(j.t=='c')cursor(j);
    else if(j.t=='resinfo'&&j.mode=='host'){if(j.ok)toast('Host screen is now '+j.w+'×'+j.h);else toast('This PC can\'t do '+j.w+'×'+j.h+'. Available: '+j.modes.join(', '),9000)}
+   else if(j.t=='inputinfo')inputInfo(j)
    else if(j.t=='files')offer(j)
    else if(j.t=='clip'&&navigator.clipboard)navigator.clipboard.writeText(j.s).catch(()=>{})}
   else{const b=m.data;q=q.then(()=>frame(b))}}}
@@ -1734,6 +1835,10 @@ async function sendFiles(list,paste){list=[...list].filter(Boolean);if(!list.len
  if(paste){if(down.has('ControlLeft')||down.has('ControlRight')){send({t:'k',c:'KeyV',d:1});send({t:'k',c:'KeyV',d:0})}else send({t:'combo',c:['ControlLeft','KeyV']});
   toast(names.length>1?'Pasted '+names.length+' files':'Pasted '+names[0],4000)}
  else toast(names.length+(names.length>1?' files':' file')+' copied to the remote PC. Press Ctrl+V in a folder there.'+(bad?' ('+bad+' could not be sent)':''),8000)}
+const WHY={locked:'This PC is showing the Windows lock screen or a permission (UAC) prompt, which FastDesk cannot control. Unlock it on the PC itself, or turn off auto-lock.',
+ admin:'The window in front is running as administrator, so Windows ignores FastDesk input for it. Close that window and try again.',
+ blocked:'Windows is rejecting mouse and keyboard input from FastDesk (error %E).'};
+function inputInfo(j){const b=$('#ib');if(!j.why){b.style.display='none';return}b.textContent=(WHY[j.why]||'Input is blocked on this PC.').replace('%E',j.err);b.style.display='block'}
 function offer(j){if(j.err){toast(j.err,7000);return}dlid=j.id;
  $('#dlt').textContent=(j.n==1&&j.name?j.name:j.n+' items')+' copied on the remote PC'+(j.size?' ('+fmt(j.size)+')':'');
  $('#dl').style.display='flex';clearTimeout(dlT);dlT=setTimeout(()=>$('#dl').style.display='none',60000)}
