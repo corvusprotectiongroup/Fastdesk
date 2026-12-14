@@ -1,0 +1,778 @@
+﻿"""
+FastDesk - password-locked remote desktop (not RDP).
+
+  FastDesk.exe                 -> setup wizard (first run) / status window (after install)
+  FastDesk.exe --host          -> run the host (what autostart launches at logon)
+  FastDesk.exe --install --password PW [--port N]   -> silent install
+  FastDesk.exe --uninstall
+
+The controlled PC runs the host. You connect from ANY browser at https://<pc-ip>:<port>,
+enter the password, and get the screen with mouse + keyboard.
+Transport: HTTPS/WSS (TLS, self-signed cert you can pin by fingerprint), changed-tile JPEG
+streaming with ack-based backpressure so latency stays low.
+"""
+import sys, os, io, json, time, ssl, asyncio, secrets, hashlib, hmac, socket, ctypes, struct
+import threading, subprocess, ipaddress, datetime, shutil, logging
+from concurrent.futures import ThreadPoolExecutor
+
+APP = "FastDesk"
+VERSION = "1.0.0"
+REPO = "corvusprotectiongroup/Fastdesk"
+# Ed25519 public key; releases must be signed with the matching private key (see release.ps1)
+UPDATE_PUBKEY = "m1O07Kx7WVeRJ1fzrhWl4fYs2Ss2hoZqa1aw3eebKq0="
+LOCAL = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+DATA = os.path.join(LOCAL, APP)
+INSTALL_DIR = os.path.join(LOCAL, "Programs", APP)
+CFG = os.path.join(DATA, "config.json")
+CRT = os.path.join(DATA, "cert.pem")
+KEY = os.path.join(DATA, "key.pem")
+LOG = os.path.join(DATA, "host.log")
+DEFAULT_PORT = 8443
+FROZEN = getattr(sys, "frozen", False)
+SELF = sys.executable if FROZEN else os.path.abspath(__file__)
+NOWIN = 0x08000000  # CREATE_NO_WINDOW
+
+# --------------------------------------------------------------------------- config / auth
+
+def load_cfg():
+    try:
+        with open(CFG, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+def save_cfg(c):
+    os.makedirs(DATA, exist_ok=True)
+    with open(CFG, "w", encoding="utf-8") as f:
+        json.dump(c, f)
+
+def hash_pw(pw, salt, iters=600_000):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, iters)
+
+def set_password(pw, port=None):
+    c = load_cfg() or {}
+    salt = secrets.token_bytes(16)
+    c.update(salt=salt.hex(), iters=600_000, hash=hash_pw(pw, salt).hex(),
+             port=int(port or c.get("port") or DEFAULT_PORT))
+    save_cfg(c)
+
+def check_pw(pw):
+    c = load_cfg()
+    if not c:
+        return False
+    h = hash_pw(pw, bytes.fromhex(c["salt"]), c["iters"])
+    return hmac.compare_digest(h, bytes.fromhex(c["hash"]))
+
+def local_ips():
+    ips = []
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ips.append(s.getsockname()[0]); s.close()
+    except Exception:
+        pass
+    try:
+        for r in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            if r[4][0] not in ips:
+                ips.append(r[4][0])
+    except Exception:
+        pass
+    return [i for i in ips if not i.startswith("127.")]
+
+def ensure_cert():
+    if os.path.exists(CRT) and os.path.exists(KEY):
+        return
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    os.makedirs(DATA, exist_ok=True)
+    k = ec.generate_private_key(ec.SECP256R1())
+    host = socket.gethostname()
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
+    sans = [x509.DNSName(host), x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+    for ip in local_ips():
+        sans.append(x509.IPAddress(ipaddress.ip_address(ip)))
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(k.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=3650))
+            .add_extension(x509.SubjectAlternativeName(sans), critical=False)
+            .sign(k, hashes.SHA256()))
+    with open(KEY, "wb") as f:
+        f.write(k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption()))
+    with open(CRT, "wb") as f:
+        f.write(cert.public_bytes(serialization.Encoding.PEM))
+
+def fingerprint():
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        with open(CRT, "rb") as f:
+            c = x509.load_pem_x509_certificate(f.read())
+        h = c.fingerprint(hashes.SHA256()).hex().upper()
+        return ":".join(h[i:i + 2] for i in range(0, len(h), 2))
+    except Exception:
+        return "?"
+
+# --------------------------------------------------------------------------- Windows input
+
+user32 = ctypes.windll.user32 if os.name == "nt" else None
+ULONG_PTR = ctypes.c_size_t
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long), ("mouseData", ctypes.c_ulong),
+                ("dwFlags", ctypes.c_ulong), ("time", ctypes.c_ulong), ("dwExtraInfo", ULONG_PTR)]
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", ctypes.c_ushort), ("wScan", ctypes.c_ushort), ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong), ("dwExtraInfo", ULONG_PTR)]
+
+class _U(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("u", _U)]
+
+def _send(inp):
+    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+MOUSE_FLAGS = {  # button -> (down, up)
+    0: (0x0002, 0x0004), 1: (0x0020, 0x0040), 2: (0x0008, 0x0010),
+}
+
+def mouse_move(x, y):
+    user32.SetCursorPos(int(x), int(y))
+
+def mouse_button(btn, down):
+    d, u = MOUSE_FLAGS.get(btn, MOUSE_FLAGS[0])
+    i = INPUT(0, _U(mi=MOUSEINPUT(0, 0, 0, d if down else u, 0, 0)))
+    _send(i)
+
+def mouse_wheel(dx, dy):
+    if dy:
+        v = max(-1200, min(1200, int(-dy * 1.2))) or (-120 if dy > 0 else 120)
+        _send(INPUT(0, _U(mi=MOUSEINPUT(0, 0, v & 0xFFFFFFFF, 0x0800, 0, 0))))
+    if dx:
+        v = max(-1200, min(1200, int(dx * 1.2))) or (120 if dx > 0 else -120)
+        _send(INPUT(0, _U(mi=MOUSEINPUT(0, 0, v & 0xFFFFFFFF, 0x1000, 0, 0))))
+
+# KeyboardEvent.code -> (set-1 scancode, extended)
+SC = {}
+for _c, _s in zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                  [0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+                   0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C]):
+    SC["Key" + _c] = (_s, 0)
+for _i in range(1, 10):
+    SC["Digit%d" % _i] = (0x01 + _i, 0)
+SC["Digit0"] = (0x0B, 0)
+for _i in range(1, 11):
+    SC["F%d" % _i] = (0x3A + _i, 0)
+SC["F11"] = (0x57, 0); SC["F12"] = (0x58, 0)
+for _n, _s in {"Minus": 0x0C, "Equal": 0x0D, "Backspace": 0x0E, "Tab": 0x0F, "BracketLeft": 0x1A,
+               "BracketRight": 0x1B, "Enter": 0x1C, "ControlLeft": 0x1D, "Semicolon": 0x27,
+               "Quote": 0x28, "Backquote": 0x29, "ShiftLeft": 0x2A, "Backslash": 0x2B,
+               "Comma": 0x33, "Period": 0x34, "Slash": 0x35, "ShiftRight": 0x36,
+               "NumpadMultiply": 0x37, "AltLeft": 0x38, "Space": 0x39, "CapsLock": 0x3A,
+               "NumLock": 0x45, "ScrollLock": 0x46, "Numpad7": 0x47, "Numpad8": 0x48,
+               "Numpad9": 0x49, "NumpadSubtract": 0x4A, "Numpad4": 0x4B, "Numpad5": 0x4C,
+               "Numpad6": 0x4D, "NumpadAdd": 0x4E, "Numpad1": 0x4F, "Numpad2": 0x50,
+               "Numpad3": 0x51, "Numpad0": 0x52, "NumpadDecimal": 0x53, "IntlBackslash": 0x56,
+               "Escape": 0x01}.items():
+    SC[_n] = (_s, 0)
+for _n, _s in {"NumpadEnter": 0x1C, "ControlRight": 0x1D, "NumpadDivide": 0x35, "AltRight": 0x38,
+               "Home": 0x47, "ArrowUp": 0x48, "PageUp": 0x49, "ArrowLeft": 0x4B, "ArrowRight": 0x4D,
+               "End": 0x4F, "ArrowDown": 0x50, "PageDown": 0x51, "Insert": 0x52, "Delete": 0x53,
+               "MetaLeft": 0x5B, "MetaRight": 0x5C, "ContextMenu": 0x5D}.items():
+    SC[_n] = (_s, 1)
+
+def key_event(code, down):
+    if code not in SC:
+        return False
+    sc, ext = SC[code]
+    fl = 0x0008 | (0x0001 if ext else 0) | (0 if down else 0x0002)
+    _send(INPUT(1, _U(ki=KEYBDINPUT(0, sc, fl, 0, 0))))
+    return True
+
+def type_text(s):
+    data = s.replace("\r\n", "\n").encode("utf-16-le")
+    for i in range(0, len(data), 2):
+        u = struct.unpack("<H", data[i:i + 2])[0]
+        if u == 10:
+            key_event("Enter", True); key_event("Enter", False); continue
+        for fl in (0x0004, 0x0004 | 0x0002):
+            _send(INPUT(1, _U(ki=KEYBDINPUT(0, u, fl, 0, 0))))
+
+# --------------------------------------------------------------------------- capture + streaming
+
+TILE = 64
+
+class Session:
+    def __init__(self, ws):
+        self.ws = ws
+        self.mon = 1
+        self.q = 65
+        self.fps = 30
+        self.inflight = 0
+        self.prev = None
+        self.force_full = True
+        self.cap = None
+        self.pool = ThreadPoolExecutor(1)
+        self.geom = (0, 0, 1, 1)
+        self.sent_size = None
+        self.keys = set()
+        self.buttons = set()
+        self.last_change = time.time()
+        self.need_refine = False
+
+    # ---- worker thread
+    def _jpeg(self, a, q):
+        from PIL import Image
+        im = Image.fromarray(a[:, :, 2::-1])
+        b = io.BytesIO()
+        im.save(b, "JPEG", quality=q, subsampling=0 if q >= 85 else 2)
+        return b.getvalue()
+
+    def _step(self):
+        import numpy as np, mss
+        if self.cap is None:
+            self.cap = mss.mss()
+        mons = self.cap.monitors
+        m = mons[self.mon] if 0 < self.mon < len(mons) else mons[1]
+        shot = self.cap.grab(m)
+        h, w = shot.height, shot.width
+        cur = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(h, w, 4)
+        self.geom = (m["left"], m["top"], w, h)
+        prev, self.prev = self.prev, cur
+        q = self.q
+        rects = None
+        full = self.force_full or prev is None or prev.shape != cur.shape
+        if not full:
+            d = cur.view(np.uint32).reshape(h, w) != prev.view(np.uint32).reshape(h, w)
+            ph, pw = -(-h // TILE) * TILE, -(-w // TILE) * TILE
+            pad = np.zeros((ph, pw), bool); pad[:h, :w] = d
+            tl = pad.reshape(ph // TILE, TILE, pw // TILE, TILE).any(axis=(1, 3))
+            if not tl.any():
+                if self.need_refine and time.time() - self.last_change > 0.5:
+                    self.need_refine = False
+                    full, q = True, 90
+                else:
+                    return None
+            else:
+                self.last_change = time.time(); self.need_refine = True
+                if tl.mean() > 0.45:
+                    full = True
+                else:
+                    rects, open_ = [], {}
+                    for ty in range(tl.shape[0]):
+                        row, tx, runs = tl[ty], 0, []
+                        while tx < len(row):
+                            if row[tx]:
+                                s = tx
+                                while tx < len(row) and row[tx]:
+                                    tx += 1
+                                runs.append((s, tx))
+                            else:
+                                tx += 1
+                        nxt = {}
+                        for r in runs:
+                            if r in open_:
+                                rc = open_[r]; rc[3] = ty + 1; nxt[r] = rc
+                            else:
+                                rc = [r[0], ty, r[1], ty + 1]; rects.append(rc); nxt[r] = rc
+                        open_ = nxt
+                    rects = [(a * TILE, b * TILE, min(w, c * TILE), min(h, dd * TILE)) for a, b, c, dd in rects]
+        if full:
+            self.force_full = False
+            if q != 90:
+                self.last_change = time.time(); self.need_refine = True
+            rects = [(0, 0, w, h)]
+        out = [struct.pack("<H", len(rects))]
+        for x0, y0, x1, y1 in rects:
+            j = self._jpeg(cur[y0:y1, x0:x1], q)
+            out.append(struct.pack("<HHHHI", x0, y0, x1 - x0, y1 - y0, len(j))); out.append(j)
+        return b"".join(out), (w, h, self.mon, len(mons) - 1,
+                               [{"i": i, "w": mm["width"], "h": mm["height"]} for i, mm in enumerate(mons) if i])
+
+    # ---- asyncio side
+    async def pump(self):
+        loop = asyncio.get_running_loop()
+        while not self.ws.closed:
+            if self.inflight >= 2:
+                await asyncio.sleep(0.002); continue
+            t0 = time.perf_counter()
+            try:
+                res = await loop.run_in_executor(self.pool, self._step)
+            except Exception as e:
+                logging.exception("capture failed: %s", e)
+                await asyncio.sleep(0.5); continue
+            if res:
+                pkt, info = res
+                if info[:3] != self.sent_size:
+                    self.sent_size = info[:3]
+                    await self.ws.send_json({"t": "hello", "w": info[0], "h": info[1], "mon": info[2],
+                                             "mons": info[4]})
+                self.inflight += 1
+                await self.ws.send_bytes(pkt)
+            await asyncio.sleep(max(0.001, 1.0 / self.fps - (time.perf_counter() - t0)))
+
+    def abs_xy(self, nx, ny):
+        l, t, w, h = self.geom
+        return l + min(max(nx, 0), 1) * (w - 1), t + min(max(ny, 0), 1) * (h - 1)
+
+    def handle(self, j):
+        t = j.get("t")
+        if t == "m":
+            mouse_move(*self.abs_xy(j["x"], j["y"]))
+        elif t == "b":
+            b, dn = int(j["b"]), bool(j["d"])
+            if "x" in j:
+                mouse_move(*self.abs_xy(j["x"], j["y"]))
+            mouse_button(b, dn)
+            (self.buttons.add if dn else self.buttons.discard)(b)
+        elif t == "w":
+            mouse_wheel(float(j.get("dx", 0)), float(j.get("dy", 0)))
+        elif t == "k":
+            c, dn = j["c"], bool(j["d"])
+            if key_event(c, dn):
+                (self.keys.add if dn else self.keys.discard)(c)
+        elif t == "text":
+            type_text(str(j.get("s", ""))[:20000])
+        elif t == "q":
+            self.q = min(95, max(20, int(j["q"]))); self.fps = min(60, max(5, int(j["fps"])))
+            self.force_full = True
+        elif t == "mon":
+            self.mon = int(j["i"]); self.prev = None; self.force_full = True
+        elif t == "full":
+            self.force_full = True
+
+    def release_all(self):
+        for c in list(self.keys):
+            key_event(c, False)
+        for b in list(self.buttons):
+            mouse_button(b, False)
+        self.keys.clear(); self.buttons.clear()
+
+# --------------------------------------------------------------------------- web server
+
+TOKENS = {}   # token -> expiry
+FAILS = {}    # ip -> [count, locked_until]
+ACTIVE = {"ws": None}
+
+def make_app():
+    from aiohttp import web
+
+    def authed(req):
+        t = req.cookies.get("fd")
+        exp = TOKENS.get(t)
+        if exp and exp > time.time():
+            return True
+        TOKENS.pop(t, None)
+        return False
+
+    async def index(req):
+        return web.Response(text=PAGE, content_type="text/html",
+                            headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY",
+                                     "Referrer-Policy": "no-referrer"})
+
+    async def session(req):
+        return web.json_response({"ok": authed(req)}, status=200 if authed(req) else 401)
+
+    async def login(req):
+        ip = req.remote or "?"
+        f = FAILS.get(ip, [0, 0])
+        if f[1] > time.time():
+            return web.json_response({"error": "Too many attempts. Wait %ds." % int(f[1] - time.time())}, status=429)
+        try:
+            pw = (await req.json()).get("password", "")
+        except Exception:
+            pw = ""
+        ok = await asyncio.get_running_loop().run_in_executor(None, check_pw, str(pw))
+        if not ok:
+            f[0] += 1
+            if f[0] >= 5:
+                f[1] = time.time() + min(900, 15 * 2 ** (f[0] - 5))
+            FAILS[ip] = f
+            logging.warning("failed login from %s (%d)", ip, f[0])
+            await asyncio.sleep(0.6)
+            return web.json_response({"error": "Wrong password."}, status=401)
+        FAILS.pop(ip, None)
+        tok = secrets.token_urlsafe(32)
+        TOKENS[tok] = time.time() + 12 * 3600
+        logging.info("login ok from %s", ip)
+        r = web.json_response({"ok": True})
+        r.set_cookie("fd", tok, httponly=True, secure=True, samesite="Strict", max_age=12 * 3600)
+        return r
+
+    async def logout(req):
+        TOKENS.pop(req.cookies.get("fd"), None)
+        return web.json_response({"ok": True})
+
+    async def ws_handler(req):
+        if not authed(req):
+            raise web.HTTPUnauthorized()
+        org = req.headers.get("Origin")
+        if org and org.split("://", 1)[-1] != req.headers.get("Host"):
+            raise web.HTTPForbidden()
+        ws = web.WebSocketResponse(max_msg_size=2 << 20, heartbeat=20, compress=False)
+        await ws.prepare(req)
+        old = ACTIVE["ws"]
+        if old is not None and not old.closed:
+            await old.close(code=4000, message=b"replaced")
+        ACTIVE["ws"] = ws
+        s = Session(ws)
+        task = asyncio.create_task(s.pump())
+        logging.info("viewer connected from %s", req.remote)
+        try:
+            async for msg in ws:
+                if msg.type == web.WSMsgType.TEXT:
+                    d = msg.data
+                    if d == "a":
+                        s.inflight = max(0, s.inflight - 1); continue
+                    try:
+                        j = json.loads(d)
+                        if j.get("t") == "p":
+                            await ws.send_json({"t": "pong", "c": j.get("c")}); continue
+                        s.handle(j)
+                    except Exception:
+                        logging.exception("bad message")
+        finally:
+            task.cancel()
+            s.release_all()
+            s.pool.shutdown(wait=False)
+            if ACTIVE["ws"] is ws:
+                ACTIVE["ws"] = None
+            logging.info("viewer disconnected")
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/", index)
+    app.router.add_get("/api/session", session)
+    app.router.add_post("/api/login", login)
+    app.router.add_post("/api/logout", logout)
+    app.router.add_get("/ws", ws_handler)
+    return app
+
+def run_host():
+    os.makedirs(DATA, exist_ok=True)
+    logging.basicConfig(filename=LOG, level=logging.INFO, format="%(asctime)s %(message)s")
+    try:
+        if os.path.exists(LOG) and os.path.getsize(LOG) > 1_000_000:
+            open(LOG, "w").close()
+    except Exception:
+        pass
+    h = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\FastDeskHost")
+    if ctypes.windll.kernel32.GetLastError() == 183:
+        return
+    try:
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        user32.SetProcessDPIAware()
+    cfg = load_cfg()
+    if not cfg:
+        logging.error("no config; run setup first"); return
+    ensure_cert()
+    from aiohttp import web
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(CRT, KEY)
+    # keep the PC awake while hosting (display may still sleep)
+    ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)
+    try:
+        os.remove(os.path.join(INSTALL_DIR, APP + ".exe.old"))
+    except OSError:
+        pass
+    if FROZEN and cfg.get("autoupdate", True):
+        threading.Thread(target=update_loop, daemon=True).start()
+
+    async def main():
+        runner = web.AppRunner(make_app(), access_log=None)
+        await runner.setup()
+        await web.TCPSite(runner, "0.0.0.0", cfg["port"], ssl_context=ctx).start()
+        logging.info("FastDesk host listening on :%d", cfg["port"])
+        await asyncio.Event().wait()
+    asyncio.run(main())
+
+# --------------------------------------------------------------------------- install / uninstall
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+def _kill_others():
+    subprocess.run(["taskkill", "/F", "/FI", "IMAGENAME eq %s.exe" % APP, "/FI", "PID ne %d" % os.getpid()],
+                   creationflags=NOWIN, capture_output=True)
+
+def _elevated_netsh(args):
+    ps = "Start-Process netsh -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '%s'" % args
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], creationflags=NOWIN, capture_output=True)
+
+def install(password, port=DEFAULT_PORT, firewall=True):
+    import winreg
+    _kill_others()
+    set_password(password, port)
+    ensure_cert()
+    if FROZEN:
+        os.makedirs(INSTALL_DIR, exist_ok=True)
+        dst = os.path.join(INSTALL_DIR, APP + ".exe")
+        if os.path.abspath(dst).lower() != os.path.abspath(SELF).lower():
+            shutil.copy2(SELF, dst)
+        cmd = '"%s" --host' % dst
+        exe = dst
+    else:
+        cmd = '"%s" "%s" --host' % (sys.executable, SELF)
+        exe = None
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        winreg.SetValueEx(k, APP, 0, winreg.REG_SZ, cmd)
+    if firewall:
+        _elevated_netsh("advfirewall firewall delete rule name=%s" % APP)
+        _elevated_netsh("advfirewall firewall add rule name=%s dir=in action=allow protocol=TCP localport=%d profile=any" % (APP, port))
+    subprocess.Popen(cmd, creationflags=NOWIN | 0x00000008, close_fds=True)
+    return [("https://%s:%d" % (ip, port)) for ip in local_ips()] or ["https://localhost:%d" % port]
+
+def uninstall():
+    import winreg
+    _kill_others()
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteValue(k, APP)
+    except OSError:
+        pass
+    _elevated_netsh("advfirewall firewall delete rule name=%s" % APP)
+    shutil.rmtree(DATA, ignore_errors=True)
+    if FROZEN and os.path.isdir(INSTALL_DIR):
+        subprocess.Popen('cmd /c ping -n 3 127.0.0.1 >nul & rmdir /s /q "%s"' % INSTALL_DIR,
+                         creationflags=NOWIN, shell=True)
+
+# --------------------------------------------------------------------------- self-update (GitHub Releases)
+
+def _ver(s):
+    try:
+        return tuple(int(x) for x in s.strip().lstrip("vV").split("."))
+    except Exception:
+        return (0,)
+
+def _http(url, limit=200 * 1024 * 1024):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "FastDesk-updater", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=60, context=ssl.create_default_context()) as r:
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("download too large")
+    return data
+
+def check_update(apply=True):
+    """Returns (status, newest_version). Downloads, signature-verifies and installs when apply=True."""
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    rel = json.loads(_http("https://api.github.com/repos/%s/releases/latest" % REPO, 1 << 20))
+    newest = rel["tag_name"].lstrip("vV")
+    if _ver(newest) <= _ver(VERSION):
+        return "uptodate", newest
+    if not apply:
+        return "available", newest
+    if not FROZEN:
+        return "dev-build", newest
+    assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
+    if APP + ".exe" not in assets or APP + ".exe.sig" not in assets:
+        return "release-missing-assets", newest
+    exe = _http(assets[APP + ".exe"])
+    sig = base64.b64decode(_http(assets[APP + ".exe.sig"], 4096).strip())
+    # Only exes signed by the owner's private key are ever installed.
+    Ed25519PublicKey.from_public_bytes(base64.b64decode(UPDATE_PUBKEY)).verify(sig, exe)
+    if exe[:2] != b"MZ":
+        raise ValueError("not an exe")
+    dst = os.path.join(INSTALL_DIR, APP + ".exe")
+    new, old = dst + ".new", dst + ".old"
+    with open(new, "wb") as f:
+        f.write(exe)
+    if os.path.exists(old):
+        try: os.remove(old)
+        except OSError: pass
+    if os.path.exists(dst):
+        os.replace(dst, old)          # a running exe can be renamed, not overwritten
+    os.replace(new, dst)
+    logging.info("updated %s -> %s, restarting", VERSION, newest)
+    subprocess.Popen('cmd /c ping -n 3 127.0.0.1 >nul & start "" "%s" --host' % dst,
+                     creationflags=NOWIN, shell=True, close_fds=True)
+    os._exit(0)
+
+def update_loop():
+    time.sleep(30)
+    while True:
+        try:
+            st, v = check_update(True)
+            logging.info("update check: %s (%s)", st, v)
+        except Exception as e:
+            logging.warning("update check failed: %s", e)
+        time.sleep(6 * 3600)
+
+# --------------------------------------------------------------------------- GUI
+
+def gui():
+    import tkinter as tk
+    from tkinter import ttk, messagebox
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+    root = tk.Tk()
+    root.title("FastDesk")
+    root.resizable(False, False)
+    f = ttk.Frame(root, padding=20); f.grid()
+    ttk.Label(f, text="FastDesk", font=("Segoe UI", 18, "bold")).grid(columnspan=2, sticky="w")
+    cfg = load_cfg()
+
+    def urls_text(port):
+        return "\n".join("https://%s:%d" % (ip, port) for ip in local_ips()) or "https://localhost:%d" % port
+
+    if cfg:
+        ttk.Label(f, text="Installed. This PC can be reached from any browser at:").grid(columnspan=2, sticky="w", pady=(6, 2))
+        t = tk.Text(f, height=max(2, len(local_ips())), width=46, font=("Consolas", 11)); t.insert("1.0", urls_text(cfg["port"])); t.config(state="disabled"); t.grid(columnspan=2)
+        ttk.Label(f, text="Certificate fingerprint (verify on first connect):", wraplength=380).grid(columnspan=2, sticky="w", pady=(10, 2))
+        t2 = tk.Text(f, height=3, width=46, font=("Consolas", 8), wrap="word"); t2.insert("1.0", fingerprint()); t2.config(state="disabled"); t2.grid(columnspan=2)
+
+        def newpw():
+            from tkinter import simpledialog
+            p = simpledialog.askstring("Change password", "New password (min 8 chars):", show="*", parent=root)
+            if p and len(p) >= 8:
+                set_password(p); TOKENS.clear()
+                _kill_others(); subprocess.Popen('"%s" --host' % SELF if FROZEN else [sys.executable, SELF, "--host"], creationflags=NOWIN)
+                messagebox.showinfo("FastDesk", "Password changed.")
+            elif p:
+                messagebox.showerror("FastDesk", "Password must be at least 8 characters.")
+        def un():
+            if messagebox.askyesno("FastDesk", "Remove FastDesk from this PC?"):
+                uninstall(); root.destroy()
+        def upd():
+            try:
+                st, v = check_update(False)
+            except Exception as e:
+                return messagebox.showerror("FastDesk", "Update check failed:\n%s" % e)
+            if st == "uptodate":
+                return messagebox.showinfo("FastDesk", "You're on the latest version (%s)." % VERSION)
+            if messagebox.askyesno("FastDesk", "Version %s is available (you have %s). Install now?" % (v, VERSION)):
+                try:
+                    _kill_others()          # stop the running host so the new one can take over
+                    st2, _ = check_update(True)   # restarts the host and exits on success
+                    messagebox.showinfo("FastDesk", "Update not applied: %s" % st2)
+                except Exception as e:
+                    messagebox.showerror("FastDesk", "Update failed:\n%s" % e)
+        ttk.Label(f, text="Version " + VERSION, foreground="#888").grid(row=6, column=0, sticky="w")
+        ttk.Button(f, text="Check for updates", command=upd).grid(row=6, column=1, sticky="e")
+        ttk.Button(f, text="Change password", command=newpw).grid(row=5, column=0, pady=14, sticky="w")
+        ttk.Button(f, text="Uninstall", command=un).grid(row=5, column=1, pady=14, sticky="e")
+    else:
+        ttk.Label(f, text="Set a password to lock this PC's remote access.").grid(columnspan=2, sticky="w", pady=(6, 10))
+        pw, pw2, port = tk.StringVar(), tk.StringVar(), tk.StringVar(value=str(DEFAULT_PORT))
+        for i, (lab, var, sh) in enumerate([("Password", pw, "*"), ("Confirm", pw2, "*"), ("Port", port, "")]):
+            ttk.Label(f, text=lab).grid(row=2 + i, column=0, sticky="w", pady=3)
+            ttk.Entry(f, textvariable=var, show=sh, width=28).grid(row=2 + i, column=1, pady=3)
+
+        def go():
+            if len(pw.get()) < 8:
+                return messagebox.showerror("FastDesk", "Password must be at least 8 characters.")
+            if pw.get() != pw2.get():
+                return messagebox.showerror("FastDesk", "Passwords don't match.")
+            try:
+                p = int(port.get()); assert 1024 <= p <= 65535
+            except Exception:
+                return messagebox.showerror("FastDesk", "Port must be 1024-65535.")
+            btn.config(state="disabled", text="Installing...")
+            root.update()
+            urls = install(pw.get(), p)
+            messagebox.showinfo("FastDesk installed",
+                                "Running now and at every logon.\n\nConnect from any browser:\n" + "\n".join(urls) +
+                                "\n\nThe browser will warn about the self-signed certificate - that's expected.\n"
+                                "Fingerprint:\n" + fingerprint())
+            root.destroy()
+        btn = ttk.Button(f, text="Install", command=go)
+        btn.grid(row=5, columnspan=2, pady=14)
+    root.mainloop()
+
+# --------------------------------------------------------------------------- web client
+
+PAGE = r"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>FastDesk</title><style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:#0b0d12;color:#e8eaf0;font:15px system-ui,Segoe UI,sans-serif;overflow:hidden}
+#login{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+#login form{background:#151925;border:1px solid #262c3d;border-radius:14px;padding:32px;width:340px;display:flex;flex-direction:column;gap:14px}
+h1{margin:0;font-size:22px}input,select,button{font:inherit;border-radius:8px;border:1px solid #2c3347;background:#0f1320;color:inherit;padding:10px 12px}
+button{cursor:pointer;background:#3b6cff;border-color:#3b6cff;font-weight:600}button.g{background:#1a2033;border-color:#2c3347;font-weight:400}
+#err{color:#ff7b7b;min-height:1.2em;font-size:13px}
+#view{position:fixed;inset:0;display:none;align-items:center;justify-content:center}
+canvas{background:#000;cursor:none;outline:none;display:block}
+#bar{position:fixed;top:0;left:50%;transform:translate(-50%,-100%);transition:transform .15s;display:flex;gap:8px;align-items:center;padding:8px 12px;background:#151925ee;border:1px solid #262c3d;border-top:0;border-radius:0 0 12px 12px;z-index:5}
+#hot{position:fixed;top:0;left:20%;right:20%;height:8px;z-index:4}
+#hot:hover+#bar,#bar:hover,#bar.show{transform:translate(-50%,0)}
+#bar button,#bar select{padding:6px 10px;font-size:13px}#st{font-size:12px;color:#8b93a7;min-width:92px;text-align:right}
+</style></head><body>
+<div id=login><form id=lf><h1>FastDesk</h1><input id=pw type=password placeholder=Password autocomplete=current-password autofocus><div id=err></div><button>Connect</button></form></div>
+<div id=view><canvas id=cv tabindex=0></canvas></div><div id=hot></div>
+<div id=bar style=display:none><select id=mon></select>
+<select id=qs><option value=0>Smooth</option><option value=1 selected>Balanced</option><option value=2>Sharp</option></select>
+<button class=g id=tx>Type text</button><button class=g id=fs>Fullscreen</button><button class=g id=dc>Disconnect</button><span id=st></span></div>
+<script>
+const $=s=>document.querySelector(s),cv=$('#cv'),g=cv.getContext('2d');let ws,W=0,H=0,q=Promise.resolve(),fr=0,lat=0,lastT=performance.now();
+const PRE=[[45,60],[65,40],[85,30]];
+async function boot(){const r=await fetch('/api/session');r.ok?start():($('#login').style.display='flex')}
+$('#lf').onsubmit=async e=>{e.preventDefault();const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:$('#pw').value})});
+ if(r.ok){$('#pw').value='';start()}else{$('#err').textContent=(await r.json()).error||'Failed'}};
+function send(o){ws&&ws.readyState==1&&ws.send(JSON.stringify(o))}
+function start(){$('#login').style.display='none';$('#view').style.display='flex';$('#bar').style.display='flex';
+ ws=new WebSocket('wss://'+location.host+'/ws');ws.binaryType='arraybuffer';
+ ws.onopen=()=>{preset();cv.focus();setInterval(()=>send({t:'p',c:performance.now()}),2000)};
+ ws.onclose=e=>{$('#view').style.display='none';$('#bar').style.display='none';$('#login').style.display='flex';$('#err').textContent=e.code==4000?'Session taken over by another viewer.':'Disconnected.'};
+ ws.onmessage=m=>{if(typeof m.data=='string'){const j=JSON.parse(m.data);
+   if(j.t=='hello'){W=cv.width=j.w;H=cv.height=j.h;fit();const s=$('#mon');s.innerHTML='';j.mons.forEach(x=>s.add(new Option('Monitor '+x.i+' ('+x.w+'Ã—'+x.h+')',x.i)));s.value=j.mon}
+   else if(j.t=='pong')lat=Math.round(performance.now()-j.c)}
+  else{const b=m.data;q=q.then(()=>frame(b))}}}
+async function frame(buf){const dv=new DataView(buf);const n=dv.getUint16(0,true);let o=2,items=[];
+ for(let i=0;i<n;i++){const x=dv.getUint16(o,true),y=dv.getUint16(o+2,true),w=dv.getUint16(o+4,true),h=dv.getUint16(o+6,true),l=dv.getUint32(o+8,true);o+=12;
+  items.push([x,y,createImageBitmap(new Blob([new Uint8Array(buf,o,l)],{type:'image/jpeg'}))]);o+=l}
+ for(const it of items){const bm=await it[2];g.drawImage(bm,it[0],it[1]);bm.close()}
+ ws.send('a');fr++;const t=performance.now();if(t-lastT>1000){$('#st').textContent=Math.round(fr*1000/(t-lastT))+' fps Â· '+lat+' ms';fr=0;lastT=t}}
+function fit(){if(!W)return;const s=Math.min(innerWidth/W,innerHeight/H);cv.style.width=W*s+'px';cv.style.height=H*s+'px'}
+addEventListener('resize',fit);
+function preset(){const p=PRE[$('#qs').value];send({t:'q',q:p[0],fps:p[1]})}
+$('#qs').onchange=preset;$('#mon').onchange=e=>send({t:'mon',i:+e.target.value});
+$('#tx').onclick=()=>{const s=prompt('Text to type on the remote PC:');if(s)send({t:'text',s});cv.focus()};
+$('#fs').onclick=async()=>{await document.documentElement.requestFullscreen();try{await navigator.keyboard.lock()}catch(e){};cv.focus()};
+$('#dc').onclick=async()=>{await fetch('/api/logout',{method:'POST'});ws.close();location.reload()};
+const pos=e=>{const r=cv.getBoundingClientRect();return{x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height}};
+let mv=null;cv.addEventListener('pointermove',e=>{mv=pos(e);if(!mv.raf){mv.raf=1;requestAnimationFrame(()=>{if(mv){send({t:'m',x:mv.x,y:mv.y});mv=null}})}});
+cv.addEventListener('pointerdown',e=>{cv.setPointerCapture(e.pointerId);cv.focus();send({t:'b',b:e.button,d:1,...pos(e)});e.preventDefault()});
+cv.addEventListener('pointerup',e=>{send({t:'b',b:e.button,d:0,...pos(e)});e.preventDefault()});
+cv.addEventListener('wheel',e=>{send({t:'w',dx:e.deltaX*(e.deltaMode?40:1),dy:e.deltaY*(e.deltaMode?40:1)});e.preventDefault()},{passive:false});
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+function key(d){return e=>{if(document.activeElement!==cv)return;send({t:'k',c:e.code,d:d});e.preventDefault()}}
+addEventListener('keydown',key(1),true);addEventListener('keyup',key(0),true);
+cv.addEventListener('blur',()=>{for(const c of ['ControlLeft','ControlRight','ShiftLeft','ShiftRight','AltLeft','AltRight','MetaLeft','MetaRight'])send({t:'k',c,d:0})});
+boot();
+</script></body></html>"""
+
+# --------------------------------------------------------------------------- entry
+
+def main():
+    a = sys.argv[1:]
+    def opt(n, d=None):
+        return a[a.index(n) + 1] if n in a and a.index(n) + 1 < len(a) else d
+    if "--host" in a:
+        run_host()
+    elif "--install" in a:
+        pw = opt("--password")
+        if not pw or len(pw) < 8:
+            sys.exit("--password (min 8 chars) required")
+        for u in install(pw, int(opt("--port", DEFAULT_PORT))):
+            print(u)
+    elif "--configure" in a:   # config only, no autostart/firewall (dev/testing)
+        set_password(opt("--configure"), opt("--port", DEFAULT_PORT)); ensure_cert()
+    elif "--version" in a:
+        print(VERSION)
+    elif "--uninstall" in a:
+        uninstall()
+    else:
+        gui()
+
+if __name__ == "__main__":
+    main()
