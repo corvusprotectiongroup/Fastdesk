@@ -11,7 +11,7 @@ if (-not (Test-Path $key)) { throw "Signing key not found at $key" }
 
 (Get-Content fastdesk.py -Raw) -replace 'VERSION = "[\d.]+"', "VERSION = `"$Version`"" | Set-Content fastdesk.py -NoNewline -Encoding utf8
 $ErrorActionPreference = 'Continue'   # PyInstaller logs to stderr, which PS 5.1 treats as an error
-python -m PyInstaller --noconfirm --onefile --noconsole --name FastDesk --distpath release --collect-submodules aiohttp fastdesk.py 2>&1 | Out-Null
+python -m PyInstaller --noconfirm --onefile --noconsole --name FastDesk --distpath release --hidden-import pystray._win32 --collect-submodules aiohttp fastdesk.py 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
 $ErrorActionPreference = 'Stop'
 

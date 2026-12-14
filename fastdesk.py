@@ -16,7 +16,7 @@ import threading, subprocess, ipaddress, datetime, shutil, logging
 from concurrent.futures import ThreadPoolExecutor
 
 APP = "FastDesk"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 REPO = "corvusprotectiongroup/Fastdesk"
 # Ed25519 public key; releases must be signed with the matching private key (see release.ps1)
 UPDATE_PUBKEY = "m1O07Kx7WVeRJ1fzrhWl4fYs2Ss2hoZqa1aw3eebKq0="
@@ -205,6 +205,72 @@ def type_text(s):
         for fl in (0x0004, 0x0004 | 0x0002):
             _send(INPUT(1, _U(ki=KEYBDINPUT(0, u, fl, 0, 0))))
 
+class CURSORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_ulong), ("flags", ctypes.c_ulong), ("hCursor", ctypes.c_void_p),
+                ("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+_CURSOR_IDS = {32512: "default", 32513: "text", 32514: "wait", 32515: "crosshair", 32516: "default",
+               32642: "nwse-resize", 32643: "nesw-resize", 32644: "ew-resize", 32645: "ns-resize",
+               32646: "move", 32648: "not-allowed", 32649: "pointer", 32650: "progress"}
+_CURSOR_MAP = {}
+
+def cursor_shape(ci):
+    if not _CURSOR_MAP:
+        user32.LoadCursorW.restype = ctypes.c_void_p
+        user32.LoadCursorW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        for i, n in _CURSOR_IDS.items():
+            _CURSOR_MAP[user32.LoadCursorW(None, i)] = n
+    if not ci.flags & 1:
+        return "none"
+    return _CURSOR_MAP.get(ci.hCursor, "default")
+
+def _clip_api():
+    k = ctypes.windll.kernel32
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    k.GlobalLock.restype = ctypes.c_void_p; k.GlobalLock.argtypes = [ctypes.c_void_p]
+    k.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    k.GlobalAlloc.restype = ctypes.c_void_p; k.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    return k
+
+def _open_clip():
+    for _ in range(10):
+        if user32.OpenClipboard(None):
+            return True
+        time.sleep(0.01)
+    return False
+
+def clip_get():
+    k = _clip_api()
+    if not _open_clip():
+        return None
+    try:
+        h = user32.GetClipboardData(13)  # CF_UNICODETEXT
+        if not h:
+            return None
+        p = k.GlobalLock(h)
+        try:
+            return ctypes.wstring_at(p)
+        finally:
+            k.GlobalUnlock(h)
+    finally:
+        user32.CloseClipboard()
+
+def clip_set(text):
+    k = _clip_api()
+    data = (text + "\0").encode("utf-16-le")
+    h = k.GlobalAlloc(0x0002, len(data))
+    p = k.GlobalLock(h)
+    ctypes.memmove(p, data, len(data))
+    k.GlobalUnlock(h)
+    if not _open_clip():
+        return
+    try:
+        user32.EmptyClipboard()
+        user32.SetClipboardData(13, h)
+    finally:
+        user32.CloseClipboard()
+
 # --------------------------------------------------------------------------- capture + streaming
 
 TILE = 64
@@ -226,25 +292,33 @@ class Session:
         self.buttons = set()
         self.last_change = time.time()
         self.need_refine = False
+        self.tw, self.th = 1920, 1080     # stream is fitted inside this (never upscaled); 0 = native
+        self.clip_seq = 0
 
     # ---- worker thread
     def _jpeg(self, a, q):
         from PIL import Image
-        im = Image.fromarray(a[:, :, 2::-1])
+        im = Image.fromarray(a[:, :, :3])
         b = io.BytesIO()
         im.save(b, "JPEG", quality=q, subsampling=0 if q >= 85 else 2)
         return b.getvalue()
 
     def _step(self):
         import numpy as np, mss
+        from PIL import Image
         if self.cap is None:
             self.cap = mss.mss()
         mons = self.cap.monitors
         m = mons[self.mon] if 0 < self.mon < len(mons) else mons[1]
         shot = self.cap.grab(m)
-        h, w = shot.height, shot.width
-        cur = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(h, w, 4)
-        self.geom = (m["left"], m["top"], w, h)
+        nw, nh = shot.width, shot.height
+        self.geom = (m["left"], m["top"], nw, nh)
+        im = Image.frombuffer("RGBA", (nw, nh), shot.bgra, "raw", "BGRA", 0, 1)
+        s = min(self.tw / nw, self.th / nh, 1.0) if self.tw and self.th else 1.0
+        if s < 1.0:
+            im = im.resize((max(1, round(nw * s)), max(1, round(nh * s))), Image.BILINEAR)
+        cur = np.asarray(im)              # RGBA, already scaled to the stream size
+        h, w = cur.shape[:2]
         prev, self.prev = self.prev, cur
         q = self.q
         rects = None
@@ -318,6 +392,29 @@ class Session:
                 await self.ws.send_bytes(pkt)
             await asyncio.sleep(max(0.001, 1.0 / self.fps - (time.perf_counter() - t0)))
 
+    async def cursor_pump(self):
+        """Streams the host cursor position/shape and clipboard changes to the viewer."""
+        ci = CURSORINFO(); last = None
+        self.clip_seq = user32.GetClipboardSequenceNumber()
+        while not self.ws.closed:
+            try:
+                ci.cbSize = ctypes.sizeof(CURSORINFO)
+                if user32.GetCursorInfo(ctypes.byref(ci)):
+                    l, t, w, h = self.geom
+                    cur = (round((ci.x - l) / max(1, w - 1), 4), round((ci.y - t) / max(1, h - 1), 4), cursor_shape(ci))
+                    if cur != last:
+                        last = cur
+                        await self.ws.send_json({"t": "c", "x": cur[0], "y": cur[1], "s": cur[2]})
+                seq = user32.GetClipboardSequenceNumber()
+                if seq != self.clip_seq:
+                    self.clip_seq = seq
+                    txt = clip_get()
+                    if txt:
+                        await self.ws.send_json({"t": "clip", "s": txt[:1_000_000]})
+            except Exception:
+                logging.exception("cursor pump")
+            await asyncio.sleep(0.016)
+
     def abs_xy(self, nx, ny):
         l, t, w, h = self.geom
         return l + min(max(nx, 0), 1) * (w - 1), t + min(max(ny, 0), 1) * (h - 1)
@@ -347,6 +444,18 @@ class Session:
             self.mon = int(j["i"]); self.prev = None; self.force_full = True
         elif t == "full":
             self.force_full = True
+        elif t == "res":
+            self.tw, self.th = max(0, int(j.get("w", 0))), max(0, int(j.get("h", 0)))
+            self.prev = None; self.force_full = True
+        elif t == "combo":                 # e.g. ["MetaLeft","KeyR"]: press in order, release reversed
+            codes = [c for c in j.get("c", []) if c in SC][:5]
+            for c in codes:
+                key_event(c, True); time.sleep(0.02)
+            for c in reversed(codes):
+                key_event(c, False); time.sleep(0.02)
+        elif t == "setclip":
+            clip_set(str(j.get("s", ""))[:1_000_000])
+            self.clip_seq = user32.GetClipboardSequenceNumber()
 
     def release_all(self):
         for c in list(self.keys):
@@ -424,6 +533,7 @@ def make_app():
         ACTIVE["ws"] = ws
         s = Session(ws)
         task = asyncio.create_task(s.pump())
+        task2 = asyncio.create_task(s.cursor_pump())
         logging.info("viewer connected from %s", req.remote)
         try:
             async for msg in ws:
@@ -439,7 +549,7 @@ def make_app():
                     except Exception:
                         logging.exception("bad message")
         finally:
-            task.cancel()
+            task.cancel(); task2.cancel()
             s.release_all()
             s.pool.shutdown(wait=False)
             if ACTIVE["ws"] is ws:
@@ -447,7 +557,38 @@ def make_app():
             logging.info("viewer disconnected")
         return ws
 
+    RESERVED = {"CON", "PRN", "AUX", "NUL"} | {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)}
+
+    async def upload(req):
+        """Receive a file from the viewer into Downloads\\FastDesk on this PC."""
+        if not authed(req):
+            raise web.HTTPUnauthorized()
+        name = os.path.basename(req.query.get("name", "file").replace("\\", "/"))
+        name = "".join(ch for ch in name if ch not in '<>:"/\\|?*' and ord(ch) >= 32).strip(" .")[:150] or "file"
+        if name.split(".")[0].upper() in RESERVED:
+            name = "_" + name
+        folder = os.path.join(os.path.expanduser("~"), "Downloads", "FastDesk")
+        os.makedirs(folder, exist_ok=True)
+        base, ext = os.path.splitext(name); path = os.path.join(folder, name); n = 1
+        while os.path.exists(path):
+            path = os.path.join(folder, "%s (%d)%s" % (base, n, ext)); n += 1
+        total, limit = 0, 4 << 30
+        try:
+            with open(path, "wb") as f:
+                async for chunk in req.content.iter_chunked(1 << 20):
+                    total += len(chunk)
+                    if total > limit:
+                        raise ValueError("too large")
+                    f.write(chunk)
+        except Exception:
+            try: os.remove(path)
+            except OSError: pass
+            return web.json_response({"error": "upload failed"}, status=400)
+        logging.info("upload %s (%d bytes) from %s", path, total, req.remote)
+        return web.json_response({"ok": True, "path": path})
+
     app = web.Application()
+    app.router.add_post("/api/upload", upload)
     app.router.add_get("/", index)
     app.router.add_get("/api/session", session)
     app.router.add_post("/api/login", login)
@@ -484,8 +625,9 @@ def run_host():
         os.remove(os.path.join(INSTALL_DIR, APP + ".exe.old"))
     except OSError:
         pass
-    if FROZEN and cfg.get("autoupdate", True):
-        threading.Thread(target=update_loop, daemon=True).start()
+    if FROZEN:  # auto-apply unless disabled; either way the tray shows when an update exists
+        threading.Thread(target=update_loop, args=(cfg.get("autoupdate", True),), daemon=True).start()
+    start_tray(cfg)
 
     async def main():
         runner = web.AppRunner(make_app(), access_log=None)
@@ -597,15 +739,64 @@ def check_update(apply=True):
                      creationflags=NOWIN, shell=True, close_fds=True)
     os._exit(0)
 
-def update_loop():
+UPDATE = {"avail": None}
+
+def update_loop(apply):
     time.sleep(30)
     while True:
         try:
-            st, v = check_update(True)
+            st, v = check_update(apply)
+            UPDATE["avail"] = v if st == "available" else None
             logging.info("update check: %s (%s)", st, v)
         except Exception as e:
             logging.warning("update check failed: %s", e)
         time.sleep(6 * 3600)
+
+def start_tray(cfg):
+    """System-tray icon for the running host: status, check for updates, update now."""
+    try:
+        import pystray, webbrowser
+        from PIL import Image, ImageDraw
+    except Exception:
+        return
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0)); d = ImageDraw.Draw(img)
+    blue = (59, 108, 255, 255)
+    d.rounded_rectangle((4, 8, 60, 44), 6, fill=blue); d.rectangle((10, 14, 54, 38), fill=(11, 13, 18, 255))
+    d.rectangle((26, 44, 38, 54), fill=blue); d.rectangle((18, 54, 46, 58), fill=blue)
+    url = "https://localhost:%d" % cfg["port"]
+
+    def check(icon, item=None):
+        try:
+            st, v = check_update(False)
+        except Exception as e:
+            return icon.notify("Update check failed: %s" % e, "FastDesk")
+        UPDATE["avail"] = v if st == "available" else None
+        icon.update_menu()
+        icon.notify("Version %s is available." % v if st == "available" else "You're on the latest version (%s)." % VERSION, "FastDesk")
+
+    def update_now(icon, item=None):
+        icon.notify("Updating to %s, restarting..." % UPDATE["avail"], "FastDesk")
+        try:
+            st, _ = check_update(True)       # exits and relaunches the host on success
+            icon.notify("Update not applied: %s" % st, "FastDesk")
+        except Exception as e:
+            icon.notify("Update failed: %s" % e, "FastDesk")
+
+    def setup(icon, item=None):
+        subprocess.Popen([SELF] if FROZEN else [sys.executable, SELF])
+
+    def quit_(icon, item=None):
+        icon.stop(); os._exit(0)
+
+    M, I = pystray.MenuItem, pystray.Menu
+    menu = I(M("FastDesk %s - running" % VERSION, None, enabled=False),
+             M(lambda i: "Update to v%s now" % UPDATE["avail"], update_now, visible=lambda i: bool(UPDATE["avail"])),
+             M("Check for updates", check),
+             M("Open in browser", lambda i, it: webbrowser.open(url)),
+             M("Settings", setup),
+             M("Exit FastDesk", quit_))
+    icon = pystray.Icon("FastDesk", img, "FastDesk", menu)
+    threading.Thread(target=icon.run, daemon=True).start()
 
 # --------------------------------------------------------------------------- GUI
 
@@ -701,51 +892,84 @@ h1{margin:0;font-size:22px}input,select,button{font:inherit;border-radius:8px;bo
 button{cursor:pointer;background:#3b6cff;border-color:#3b6cff;font-weight:600}button.g{background:#1a2033;border-color:#2c3347;font-weight:400}
 #err{color:#ff7b7b;min-height:1.2em;font-size:13px}
 #view{position:fixed;inset:0;display:none;align-items:center;justify-content:center}
-canvas{background:#000;cursor:none;outline:none;display:block}
-#bar{position:fixed;top:0;left:50%;transform:translate(-50%,-100%);transition:transform .15s;display:flex;gap:8px;align-items:center;padding:8px 12px;background:#151925ee;border:1px solid #262c3d;border-top:0;border-radius:0 0 12px 12px;z-index:5}
-#hot{position:fixed;top:0;left:20%;right:20%;height:8px;z-index:4}
+canvas{background:#000;outline:none;display:block}
+#bar{position:fixed;top:0;left:50%;transform:translate(-50%,-100%);transition:transform .15s;display:flex;gap:8px;align-items:center;padding:8px 12px;background:#151925ee;border:1px solid #262c3d;border-top:0;border-radius:0 0 12px 12px;z-index:5;max-width:98vw;flex-wrap:wrap;justify-content:center}
+#hot{position:fixed;top:0;left:10%;right:10%;height:8px;z-index:4}
 #hot:hover+#bar,#bar:hover,#bar.show{transform:translate(-50%,0)}
-#bar button,#bar select{padding:6px 10px;font-size:13px}#st{font-size:12px;color:#8b93a7;min-width:92px;text-align:right}
+#bar button,#bar select{padding:6px 10px;font-size:13px}#st{font-size:12px;color:#8b93a7;min-width:110px;text-align:right}
+#gh{position:fixed;display:none;pointer-events:none;z-index:3;filter:drop-shadow(0 0 3px #3b6cff)}
+#msg{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#151925ee;border:1px solid #262c3d;border-radius:10px;padding:8px 14px;font-size:13px;display:none;z-index:6}
 </style></head><body>
 <div id=login><form id=lf><h1>FastDesk</h1><input id=pw type=password placeholder=Password autocomplete=current-password autofocus><div id=err></div><button>Connect</button></form></div>
-<div id=view><canvas id=cv tabindex=0></canvas></div><div id=hot></div>
-<div id=bar style=display:none><select id=mon></select>
-<select id=qs><option value=0>Smooth</option><option value=1 selected>Balanced</option><option value=2>Sharp</option></select>
-<button class=g id=tx>Type text</button><button class=g id=fs>Fullscreen</button><button class=g id=dc>Disconnect</button><span id=st></span></div>
+<div id=view><canvas id=cv tabindex=0></canvas></div>
+<svg id=gh width=20 height=24 viewBox="0 0 20 24"><path d="M2 2v18l5-5 4 8 3-1-4-8h7z" fill="#fff" stroke="#000" stroke-width="1.5"/></svg>
+<div id=hot></div>
+<div id=bar style=display:none>
+<select id=mon title=Monitor></select>
+<select id=rs title=Resolution><option value=1920x1080 selected>1920Ã—1080</option><option value=1280x720>1280Ã—720</option><option value=0x0>Native</option></select>
+<select id=qs title=Quality><option value=0>Smooth</option><option value=1 selected>Balanced</option><option value=2>Sharp</option></select>
+<select id=ks title="Send keys"><option value="">Keysâ€¦</option>
+<option value='["MetaLeft"]'>Windows key</option><option value='["MetaLeft","KeyR"]'>Win + R</option><option value='["MetaLeft","KeyE"]'>Win + E</option>
+<option value='["MetaLeft","KeyD"]'>Win + D</option><option value='["MetaLeft","KeyTab"]'>Win + Tab</option><option value='["AltLeft","Tab"]'>Alt + Tab</option>
+<option value='["AltLeft","F4"]'>Alt + F4</option><option value='["ControlLeft","ShiftLeft","Escape"]'>Task Manager</option><option value='["MetaLeft","KeyV"]'>Win + V</option></select>
+<button class=g id=tx>Type text</button><button class=g id=up>Send file</button><input type=file id=fi style=display:none>
+<button class=g id=fs>Fullscreen</button><button class=g id=dc>Disconnect</button><span id=st></span></div>
+<div id=msg></div>
 <script>
-const $=s=>document.querySelector(s),cv=$('#cv'),g=cv.getContext('2d');let ws,W=0,H=0,q=Promise.resolve(),fr=0,lat=0,lastT=performance.now();
+const $=s=>document.querySelector(s),cv=$('#cv'),g=cv.getContext('2d');
+let ws,W=0,H=0,q=Promise.resolve(),kq=Promise.resolve(),fr=0,lat=0,lastT=performance.now(),pingT,tries=0,quit=false,over=false,L={x:0,y:0,t:0},rc=null;
 const PRE=[[45,60],[65,40],[85,30]];
+function toast(s,ms=2500){const m=$('#msg');m.textContent=s;m.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>m.style.display='none',ms)}
 async function boot(){const r=await fetch('/api/session');r.ok?start():($('#login').style.display='flex')}
 $('#lf').onsubmit=async e=>{e.preventDefault();const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:$('#pw').value})});
- if(r.ok){$('#pw').value='';start()}else{$('#err').textContent=(await r.json()).error||'Failed'}};
+ if(r.ok){$('#pw').value='';quit=false;tries=0;start()}else{$('#err').textContent=(await r.json()).error||'Failed'}};
 function send(o){ws&&ws.readyState==1&&ws.send(JSON.stringify(o))}
 function start(){$('#login').style.display='none';$('#view').style.display='flex';$('#bar').style.display='flex';
  ws=new WebSocket('wss://'+location.host+'/ws');ws.binaryType='arraybuffer';
- ws.onopen=()=>{preset();cv.focus();setInterval(()=>send({t:'p',c:performance.now()}),2000)};
- ws.onclose=e=>{$('#view').style.display='none';$('#bar').style.display='none';$('#login').style.display='flex';$('#err').textContent=e.code==4000?'Session taken over by another viewer.':'Disconnected.'};
+ ws.onopen=()=>{tries=0;$('#msg').style.display='none';preset();res();cv.focus();pingT=setInterval(()=>send({t:'p',c:performance.now()}),2000)};
+ ws.onclose=async e=>{clearInterval(pingT);$('#gh').style.display='none';
+  if(!quit&&e.code!=4000&&tries<30){tries++;toast('Connection lost â€” reconnectingâ€¦',60000);
+   await new Promise(r=>setTimeout(r,1500));try{const r=await fetch('/api/session');if(r.ok)return start()}catch(_){return ws.onclose(e)}}
+  $('#view').style.display='none';$('#bar').style.display='none';$('#login').style.display='flex';
+  $('#err').textContent=e.code==4000?'Session taken over by another viewer.':quit?'':'Disconnected.'};
  ws.onmessage=m=>{if(typeof m.data=='string'){const j=JSON.parse(m.data);
    if(j.t=='hello'){W=cv.width=j.w;H=cv.height=j.h;fit();const s=$('#mon');s.innerHTML='';j.mons.forEach(x=>s.add(new Option('Monitor '+x.i+' ('+x.w+'Ã—'+x.h+')',x.i)));s.value=j.mon}
-   else if(j.t=='pong')lat=Math.round(performance.now()-j.c)}
+   else if(j.t=='pong')lat=Math.round(performance.now()-j.c);
+   else if(j.t=='c')cursor(j);
+   else if(j.t=='clip'&&navigator.clipboard)navigator.clipboard.writeText(j.s).catch(()=>{})}
   else{const b=m.data;q=q.then(()=>frame(b))}}}
+function cursor(j){rc=j;cv.style.cursor=j.s;const r=cv.getBoundingClientRect(),gh=$('#gh');
+ const far=Math.hypot((j.x-L.x)*r.width,(j.y-L.y)*r.height)>14;
+ if(j.s!='none'&&(!over||far)){gh.style.display='block';gh.style.left=(r.left+j.x*r.width)+'px';gh.style.top=(r.top+j.y*r.height)+'px'}else gh.style.display='none'}
 async function frame(buf){const dv=new DataView(buf);const n=dv.getUint16(0,true);let o=2,items=[];
  for(let i=0;i<n;i++){const x=dv.getUint16(o,true),y=dv.getUint16(o+2,true),w=dv.getUint16(o+4,true),h=dv.getUint16(o+6,true),l=dv.getUint32(o+8,true);o+=12;
   items.push([x,y,createImageBitmap(new Blob([new Uint8Array(buf,o,l)],{type:'image/jpeg'}))]);o+=l}
  for(const it of items){const bm=await it[2];g.drawImage(bm,it[0],it[1]);bm.close()}
- ws.send('a');fr++;const t=performance.now();if(t-lastT>1000){$('#st').textContent=Math.round(fr*1000/(t-lastT))+' fps Â· '+lat+' ms';fr=0;lastT=t}}
+ ws.send('a');fr++;const t=performance.now();if(t-lastT>1000){$('#st').textContent=W+'Ã—'+H+' Â· '+Math.round(fr*1000/(t-lastT))+' fps Â· '+lat+' ms';fr=0;lastT=t}}
 function fit(){if(!W)return;const s=Math.min(innerWidth/W,innerHeight/H);cv.style.width=W*s+'px';cv.style.height=H*s+'px'}
 addEventListener('resize',fit);
 function preset(){const p=PRE[$('#qs').value];send({t:'q',q:p[0],fps:p[1]})}
-$('#qs').onchange=preset;$('#mon').onchange=e=>send({t:'mon',i:+e.target.value});
+function res(){const [w,h]=$('#rs').value.split('x').map(Number);send({t:'res',w,h})}
+$('#qs').onchange=preset;$('#rs').onchange=res;$('#mon').onchange=e=>send({t:'mon',i:+e.target.value});
+$('#ks').onchange=e=>{if(e.target.value)send({t:'combo',c:JSON.parse(e.target.value)});e.target.value='';cv.focus()};
 $('#tx').onclick=()=>{const s=prompt('Text to type on the remote PC:');if(s)send({t:'text',s});cv.focus()};
 $('#fs').onclick=async()=>{await document.documentElement.requestFullscreen();try{await navigator.keyboard.lock()}catch(e){};cv.focus()};
-$('#dc').onclick=async()=>{await fetch('/api/logout',{method:'POST'});ws.close();location.reload()};
+$('#dc').onclick=async()=>{quit=true;await fetch('/api/logout',{method:'POST'});ws.close();location.reload()};
+$('#up').onclick=()=>$('#fi').click();
+$('#fi').onchange=e=>{const f=e.target.files[0];if(!f)return;const x=new XMLHttpRequest();x.open('POST','/api/upload?name='+encodeURIComponent(f.name));
+ x.upload.onprogress=p=>toast('Uploading '+f.name+' '+Math.round(p.loaded*100/p.total)+'%',60000);
+ x.onload=()=>{try{const j=JSON.parse(x.responseText);toast(j.ok?'Saved on remote PC: '+j.path:'Upload failed',6000)}catch(_){toast('Upload failed')}};x.onerror=()=>toast('Upload failed');
+ x.send(f);e.target.value=''};
 const pos=e=>{const r=cv.getBoundingClientRect();return{x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height}};
-let mv=null;cv.addEventListener('pointermove',e=>{mv=pos(e);if(!mv.raf){mv.raf=1;requestAnimationFrame(()=>{if(mv){send({t:'m',x:mv.x,y:mv.y});mv=null}})}});
+let mv=null;cv.addEventListener('pointermove',e=>{mv=pos(e);L={...mv,t:performance.now()};if(!mv.raf){mv.raf=1;requestAnimationFrame(()=>{if(mv){send({t:'m',x:mv.x,y:mv.y});mv=null}})}});
+cv.addEventListener('pointerenter',()=>{over=true;$('#gh').style.display='none'});cv.addEventListener('pointerleave',()=>{over=false;if(rc)cursor(rc)});
 cv.addEventListener('pointerdown',e=>{cv.setPointerCapture(e.pointerId);cv.focus();send({t:'b',b:e.button,d:1,...pos(e)});e.preventDefault()});
 cv.addEventListener('pointerup',e=>{send({t:'b',b:e.button,d:0,...pos(e)});e.preventDefault()});
 cv.addEventListener('wheel',e=>{send({t:'w',dx:e.deltaX*(e.deltaMode?40:1),dy:e.deltaY*(e.deltaMode?40:1)});e.preventDefault()},{passive:false});
 cv.addEventListener('contextmenu',e=>e.preventDefault());
-function key(d){return e=>{if(document.activeElement!==cv)return;send({t:'k',c:e.code,d:d});e.preventDefault()}}
+function key(d){return e=>{if(document.activeElement!==cv)return;e.preventDefault();const m={t:'k',c:e.code,d:d};
+ if(d&&e.ctrlKey&&e.code=='KeyV'&&navigator.clipboard&&navigator.clipboard.readText)kq=kq.then(async()=>{try{send({t:'setclip',s:await navigator.clipboard.readText()})}catch(_){}send(m)});
+ else kq=kq.then(()=>send(m))}}
 addEventListener('keydown',key(1),true);addEventListener('keyup',key(0),true);
 cv.addEventListener('blur',()=>{for(const c of ['ControlLeft','ControlRight','ShiftLeft','ShiftRight','AltLeft','AltRight','MetaLeft','MetaRight'])send({t:'k',c,d:0})});
 boot();
