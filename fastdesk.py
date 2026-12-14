@@ -16,8 +16,9 @@ import threading, subprocess, ipaddress, datetime, shutil, logging
 from concurrent.futures import ThreadPoolExecutor
 
 APP = "FastDesk"
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 REPO = "corvusprotectiongroup/Fastdesk"
+ASSET = "FastDesk-win.exe"   # release asset name (+ ".sig2" signature)
 # Ed25519 public key; releases must be signed with the matching private key (see release.ps1)
 UPDATE_PUBKEY = "m1O07Kx7WVeRJ1fzrhWl4fYs2Ss2hoZqa1aw3eebKq0="
 LOCAL = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
@@ -31,6 +32,13 @@ DEFAULT_PORT = 8443
 FROZEN = getattr(sys, "frozen", False)
 SELF = sys.executable if FROZEN else os.path.abspath(__file__)
 NOWIN = 0x08000000  # CREATE_NO_WINDOW
+
+def clean_env():
+    """Environment for re-launching our own exe. Without this, PyInstaller's child inherits the parent's
+    temp-extraction folder (deleted when the parent exits) and dies with 'Failed to load Python DLL'."""
+    e = {k: v for k, v in os.environ.items() if not k.startswith("_PYI") and k != "_MEIPASS2"}
+    e["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return e
 
 # --------------------------------------------------------------------------- config / auth
 
@@ -984,8 +992,8 @@ def run_host():
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 def _kill_others():
-    subprocess.run(["taskkill", "/F", "/FI", "IMAGENAME eq %s.exe" % APP, "/FI", "PID ne %d" % os.getpid()],
-                   creationflags=NOWIN, capture_output=True)
+    subprocess.run(["taskkill", "/F", "/FI", "IMAGENAME eq %s.exe" % APP, "/FI", "PID ne %d" % os.getpid(),
+                    "/FI", "PID ne %d" % os.getppid()], creationflags=NOWIN, capture_output=True)
 
 def _elevated_netsh(args):
     ps = "Start-Process netsh -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '%s'" % args
@@ -1019,8 +1027,32 @@ def install(password, port=DEFAULT_PORT, firewall=True, allow=None):
     if firewall:
         _elevated_netsh("advfirewall firewall delete rule name=%s" % APP)
         _elevated_netsh("advfirewall firewall add rule name=%s dir=in action=allow protocol=TCP localport=%d profile=any%s" % (APP, port, (" remoteip=" + ",".join(allow)) if allow else ""))
-    subprocess.Popen(cmd, creationflags=NOWIN | 0x00000008, close_fds=True)
+    subprocess.Popen(cmd, creationflags=NOWIN | 0x00000008, close_fds=True, env=clean_env())
     return [("https://%s:%d" % (ip, port)) for ip in local_ips()] or ["https://localhost:%d" % port]
+
+def upgrade_here():
+    """Install THIS exe over the installed copy (password/settings untouched) and restart the host."""
+    import winreg
+    if not FROZEN:
+        return
+    _kill_others()
+    time.sleep(1.5)
+    os.makedirs(INSTALL_DIR, exist_ok=True)
+    dst = os.path.join(INSTALL_DIR, APP + ".exe")
+    if os.path.abspath(dst).lower() != os.path.abspath(SELF).lower():
+        for _ in range(10):
+            try:
+                if os.path.exists(dst + ".old"):
+                    os.remove(dst + ".old")
+                if os.path.exists(dst):
+                    os.replace(dst, dst + ".old")
+                shutil.copy2(SELF, dst)
+                break
+            except OSError:
+                time.sleep(1)
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        winreg.SetValueEx(k, APP, 0, winreg.REG_SZ, '"%s" --host' % dst)
+    subprocess.Popen('"%s" --host' % dst, creationflags=NOWIN | 0x00000008, close_fds=True, env=clean_env())
 
 def uninstall():
     import winreg
@@ -1044,14 +1076,49 @@ def _ver(s):
     except Exception:
         return (0,)
 
-def _http(url, limit=200 * 1024 * 1024):
-    import urllib.request
-    req = urllib.request.Request(url, headers={"User-Agent": "FastDesk-updater", "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=60, context=ssl.create_default_context()) as r:
-        data = r.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("download too large")
-    return data
+def _http(url, limit=200 * 1024 * 1024, total_timeout=900, stall=20, min_speed=50_000):
+    """Download with stall detection: abandons a connection that is stuck or trickling (<50 KB/s over 15s),
+    then resumes from the bytes already received (HTTP Range) on a fresh connection. Logs progress."""
+    import urllib.request, http.client
+    ctx = ssl.create_default_context()
+    data, length, t0, tries = bytearray(), None, time.time(), 0
+    while True:
+        hdr = {"User-Agent": "FastDesk-updater", "Accept": "application/octet-stream, application/vnd.github+json"}
+        if data:
+            hdr["Range"] = "bytes=%d-" % len(data)
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=stall, context=ctx) as r:
+                cl = r.headers.get("Content-Length")
+                if data and r.status != 206:
+                    data.clear()                      # server ignored Range: start over
+                length = (len(data) + int(cl)) if cl and r.status == 206 else (int(cl) if cl else length)
+                win_t, win_b, last_log = time.time(), len(data), time.time()
+                while True:
+                    chunk = r.read1(1 << 18)          # returns after one recv, so a dead socket times out in `stall` s
+                    if not chunk:
+                        break
+                    data += chunk
+                    if len(data) > limit:
+                        raise ValueError("download too large")
+                    now = time.time()
+                    if now - t0 > total_timeout:
+                        raise TimeoutError("download took too long")
+                    if now - win_t >= 15:
+                        if (len(data) - win_b) / (now - win_t) < min_speed and length and length > 2_000_000:
+                            raise TimeoutError("connection too slow")
+                        win_t, win_b = now, len(data)
+                    if now - last_log >= 10:
+                        logging.info("downloading: %d / %s KB", len(data) // 1024, (length or 0) // 1024)
+                        last_log = now
+            if length is None or len(data) >= length:
+                return bytes(data)
+            raise http.client.IncompleteRead(bytes(data), length - len(data))
+        except (TimeoutError, OSError, http.client.HTTPException) as e:
+            tries += 1
+            if tries > 8 or time.time() - t0 > total_timeout:
+                raise
+            logging.info("download interrupted (%s) at %d KB; retrying on a new connection", e, len(data) // 1024)
+            time.sleep(2)
 
 def release_message(version, exe):
     return b"FastDesk-release\n" + version.encode() + b"\n" + hashlib.sha256(exe).digest()
@@ -1069,13 +1136,13 @@ def check_update(apply=True):
     if not FROZEN:
         return "dev-build", newest
     assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
-    if APP + ".exe" not in assets or APP + ".exe.sig2" not in assets:
+    if ASSET not in assets or ASSET + ".sig2" not in assets:
         return "release-missing-assets", newest
-    for u in (assets[APP + ".exe"], assets[APP + ".exe.sig2"]):
+    for u in (assets[ASSET], assets[ASSET + ".sig2"]):
         if not u.startswith("https://github.com/%s/releases/download/" % REPO):
             raise ValueError("unexpected download location")
-    exe = _http(assets[APP + ".exe"])
-    sig = base64.b64decode(_http(assets[APP + ".exe.sig2"], 4096).strip())
+    exe = _http(assets[ASSET])
+    sig = base64.b64decode(_http(assets[ASSET + ".sig2"], 4096).strip())
     # Only exes signed by the owner's private key are installed, and the signature covers the VERSION too,
     # so an old (vulnerable) signed build can't be re-labelled as a newer release.
     Ed25519PublicKey.from_public_bytes(base64.b64decode(UPDATE_PUBKEY)).verify(sig, release_message(newest, exe))
@@ -1095,21 +1162,28 @@ def check_update(apply=True):
     os.replace(new, dst)
     logging.info("updated %s -> %s, restarting", VERSION, newest)
     subprocess.Popen('cmd /c ping -n 3 127.0.0.1 >nul & start "" "%s" --host' % dst,
-                     creationflags=NOWIN, shell=True, close_fds=True)
+                     creationflags=NOWIN, shell=True, close_fds=True, env=clean_env())
     os._exit(0)
 
 UPDATE = {"avail": None}
 
 def update_loop(apply):
-    time.sleep(30)
+    """Checks 15s after start, then every 30 min. Never restarts the host while someone is connected:
+    it waits and retries every 2 minutes until the viewer has left."""
+    time.sleep(15)
     while True:
+        wait = 30 * 60
         try:
-            st, v = check_update(apply)
+            ws = ACTIVE["ws"]
+            busy = ws is not None and not ws.closed
+            st, v = check_update(apply and not busy)
             UPDATE["avail"] = v if st == "available" else None
-            logging.info("update check: %s (%s)", st, v)
+            if st == "available" and busy:
+                wait = 120
+            logging.info("update check: %s (%s)%s", st, v, " [viewer connected, waiting]" if st == "available" and busy else "")
         except Exception as e:
             logging.warning("update check failed: %s", e)
-        time.sleep(6 * 3600)
+        time.sleep(wait)
 
 def start_tray(cfg):
     """System-tray icon for the running host: status, check for updates, update now."""
@@ -1131,7 +1205,9 @@ def start_tray(cfg):
             return icon.notify("Update check failed: %s" % e, "FastDesk")
         UPDATE["avail"] = v if st == "available" else None
         icon.update_menu()
-        icon.notify("Version %s is available." % v if st == "available" else "You're on the latest version (%s)." % VERSION, "FastDesk")
+        if st == "available":
+            return update_now(icon)       # you asked to check: just install it
+        icon.notify("You're on the latest version (%s)." % VERSION, "FastDesk")
 
     def update_now(icon, item=None):
         icon.notify("Updating to %s, restarting..." % UPDATE["avail"], "FastDesk")
@@ -1142,7 +1218,7 @@ def start_tray(cfg):
             icon.notify("Update failed: %s" % e, "FastDesk")
 
     def setup(icon, item=None):
-        subprocess.Popen([SELF] if FROZEN else [sys.executable, SELF])
+        subprocess.Popen([SELF] if FROZEN else [sys.executable, SELF], env=clean_env())
 
     def quit_(icon, item=None):
         icon.stop(); os._exit(0)
@@ -1187,7 +1263,7 @@ def gui():
             p = simpledialog.askstring("Change password", "New password (min 12 chars):", show="*", parent=root)
             if p and pw_ok(p):
                 set_password(p); TOKENS.clear()
-                _kill_others(); subprocess.Popen('"%s" --host' % SELF if FROZEN else [sys.executable, SELF, "--host"], creationflags=NOWIN)
+                _kill_others(); subprocess.Popen('"%s" --host' % SELF if FROZEN else [sys.executable, SELF, "--host"], creationflags=NOWIN, env=clean_env())
                 messagebox.showinfo("FastDesk", "Password changed.")
             elif p:
                 messagebox.showerror("FastDesk", "Password must be at least 12 characters.")
@@ -1201,13 +1277,13 @@ def gui():
                 return messagebox.showerror("FastDesk", "Update check failed:\n%s" % e)
             if st == "uptodate":
                 return messagebox.showinfo("FastDesk", "You're on the latest version (%s)." % VERSION)
-            if messagebox.askyesno("FastDesk", "Version %s is available (you have %s). Install now?" % (v, VERSION)):
-                try:
-                    _kill_others()          # stop the running host so the new one can take over
-                    st2, _ = check_update(True)   # restarts the host and exits on success
-                    messagebox.showinfo("FastDesk", "Update not applied: %s" % st2)
-                except Exception as e:
-                    messagebox.showerror("FastDesk", "Update failed:\n%s" % e)
+            try:
+                messagebox.showinfo("FastDesk", "Updating %s -> %s. FastDesk will restart by itself." % (VERSION, v))
+                _kill_others()                # stop the running host so the new one can take over
+                st2, _ = check_update(True)   # restarts the host and exits on success
+                messagebox.showinfo("FastDesk", "Update not applied: %s" % st2)
+            except Exception as e:
+                messagebox.showerror("FastDesk", "Update failed: %s" % e)
         ttk.Label(f, text="Version " + VERSION, foreground="#888").grid(row=6, column=0, sticky="w")
         ttk.Button(f, text="Check for updates", command=upd).grid(row=6, column=1, sticky="e")
         def twofa():
@@ -1244,6 +1320,12 @@ def gui():
             ttk.Button(fr, text="Turn on", command=confirm).grid(row=5, columnspan=2, pady=10)
         ttk.Button(f, text="Turn off 2-step login" if cfg.get("totp") else "Set up 2-step login (recommended)",
                    command=twofa).grid(row=7, columnspan=2, pady=(0, 6), sticky="ew")
+        if FROZEN and os.path.abspath(SELF).lower() != os.path.abspath(os.path.join(INSTALL_DIR, APP + ".exe")).lower():
+            def here():
+                upgrade_here()
+                messagebox.showinfo("FastDesk", "The installed copy now runs this version (%s). Your password and settings are unchanged." % VERSION)
+                root.destroy()
+            ttk.Button(f, text="Install this version over the existing one (%s)" % VERSION, command=here).grid(row=8, columnspan=2, pady=(0, 6), sticky="ew")
         ttk.Button(f, text="Change password", command=newpw).grid(row=5, column=0, pady=14, sticky="w")
         ttk.Button(f, text="Uninstall", command=un).grid(row=5, column=1, pady=14, sticky="e")
     else:
@@ -1422,8 +1504,21 @@ def main():
         c = load_cfg() or {}; c.pop("totp", None); save_cfg(c)
     elif "--configure" in a:   # config only, no autostart/firewall (dev/testing)
         set_password(opt("--configure"), opt("--port", DEFAULT_PORT)); ensure_cert()
+    elif "--upgrade" in a:
+        upgrade_here()
     elif "--version" in a:
         print(VERSION)
+    elif "--update" in a:                 # check GitHub and install the newest release right now
+        os.makedirs(DATA, exist_ok=True)
+        logging.basicConfig(filename=LOG, level=logging.INFO, format="%(asctime)s %(message)s")
+        try:
+            st, v = check_update(False)
+            if st == "available":
+                _kill_others()
+                st, v = check_update(True)    # restarts the host and exits on success
+            logging.info("--update: %s (%s)", st, v)
+        except Exception as e:
+            logging.warning("--update failed: %s", e)
     elif "--uninstall" in a:
         uninstall()
     else:

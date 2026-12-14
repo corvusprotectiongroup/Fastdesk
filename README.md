@@ -4,7 +4,7 @@ Password-locked remote desktop. The host runs on the PC you want to control; con
 See [SECURITY.md](SECURITY.md) for how it is protected.
 
 ## Install (new PC)
-1. Download **[FastDesk.exe](https://github.com/corvusprotectiongroup/Fastdesk/releases/latest/download/FastDesk.exe)**
+1. Download **[FastDesk-win.exe](https://github.com/corvusprotectiongroup/Fastdesk/releases/latest/download/FastDesk-win.exe)**
    (Windows SmartScreen may warn because the exe isn't code-signed: *More info -> Run anyway*).
 2. Double-click it, choose a password (12+ characters) and optionally restrict which IPs may connect.
 3. Open the address it shows (`https://<pc-ip>:8443`) in any browser and sign in.
@@ -14,15 +14,27 @@ Silent install: `FastDesk.exe --install --password "<12+ chars>" --port 8443 --a
 
 ## Updates
 Installed hosts check the latest GitHub Release at startup and every 6 hours (tray icon: *Check for updates*).
-A release must contain `FastDesk.exe`, `FastDesk.exe.sig` and `FastDesk.exe.sig2`. Hosts refuse anything whose
+A release must contain `FastDesk-win.exe` and `FastDesk-win.exe.sig2`. Hosts refuse anything whose
 signature doesn't verify against the public key built into them; `.sig2` also binds the version number, which
 prevents old builds being replayed as new releases.
 
 Ship an update: `.\release.ps1 -Version 1.4.0 -Publish` (builds, signs, and creates the release with `gh`).
-Without `-Publish`, upload the three files in `release\` to a release tagged `v1.4.0`.
+Without `-Publish`, upload the two files `FastDesk-win.exe` and `FastDesk-win.exe.sig2` from `release\` to a release tagged `v1.4.0`.
 
 Keep `%USERPROFILE%\.fastdesk-signing\private.pem` private and backed up. If it's lost, existing
 installs can't be updated automatically and need a manual reinstall.
 
 Disable auto-update on a PC: set `"autoupdate": false` in `%LOCALAPPDATA%\FastDesk\config.json`
 (the tray still shows when an update exists).
+
+## Upgrading a PC that is on 1.4.0 or older
+Hosts up to 1.4.0 can't restart themselves after a self-update, so releases from 1.4.1 on are published under a
+new file name (`FastDesk-win.exe`) that those versions ignore. Upgrade them once by hand; password, 2-step
+login and settings are kept. In PowerShell on that PC:
+
+```powershell
+$e="$env:TEMP\FastDesk-win.exe"; iwr https://github.com/corvusprotectiongroup/Fastdesk/releases/latest/download/FastDesk-win.exe -OutFile $e; Start-Process $e -ArgumentList '--upgrade'
+```
+
+(Or download it, double-click, and press *Install this version over the existing one*.) From 1.4.1 on, hosts update
+themselves, and *Check for updates* in the tray menu installs immediately.
