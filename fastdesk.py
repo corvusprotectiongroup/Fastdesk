@@ -16,7 +16,7 @@ import threading, subprocess, ipaddress, datetime, shutil, logging
 from concurrent.futures import ThreadPoolExecutor
 
 APP = "FastDesk"
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 REPO = "corvusprotectiongroup/Fastdesk"
 # Ed25519 public key; releases must be signed with the matching private key (see release.ps1)
 UPDATE_PUBKEY = "m1O07Kx7WVeRJ1fzrhWl4fYs2Ss2hoZqa1aw3eebKq0="
@@ -735,6 +735,96 @@ def make_app():
         r.set_cookie(COOKIE, tok, httponly=True, secure=True, samesite="Strict", max_age=SESSION_MAX, path="/")
         return r
 
+    async def reauth(req, pw):
+        """Password re-check for sensitive actions; shares the login lockout counters."""
+        ip = req.remote or "?"
+        now = time.time()
+        f = FAILS.get(ip, [0, 0])
+        if f[1] > now:
+            return False
+        async with login_sem:
+            ok = await asyncio.get_running_loop().run_in_executor(None, check_pw, pw)
+        if not ok:
+            f[0] += 1
+            if f[0] >= 5:
+                f[1] = time.time() + min(900, 15 * 2 ** (f[0] - 5))
+            FAILS[ip] = f
+            GFAIL.append(now)
+            logging.warning("failed re-auth from %s", ip)
+            await asyncio.sleep(0.6)
+        return ok
+
+    async def tf_status(req):
+        if not authed(req):
+            raise web.HTTPUnauthorized()
+        return web.json_response({"enabled": bool((load_cfg() or {}).get("totp"))})
+
+    async def tf_start(req):
+        rec = authed(req)
+        if not rec:
+            raise web.HTTPUnauthorized()
+        if not origin_ok(req):
+            raise web.HTTPForbidden()
+        try:
+            pw = str((await req.json()).get("password", ""))[:256]
+        except Exception:
+            pw = ""
+        if not await reauth(req, pw):
+            return web.json_response({"error": "Wrong password."}, status=401)
+        if (load_cfg() or {}).get("totp"):
+            return web.json_response({"error": "2-step login is already on."}, status=400)
+        secret = b32_secret()
+        rec["pending_totp"] = secret; rec["tf_fails"] = 0
+        import qrcode
+        buf = io.BytesIO()
+        qrcode.make(totp_uri(secret)).save(buf, "PNG")
+        return web.json_response({"secret": secret, "qr": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()})
+
+    async def tf_confirm(req):
+        rec = authed(req)
+        if not rec:
+            raise web.HTTPUnauthorized()
+        if not origin_ok(req):
+            raise web.HTTPForbidden()
+        secret = rec.get("pending_totp")
+        if not secret:
+            return web.json_response({"error": "Start again."}, status=400)
+        try:
+            code = str((await req.json()).get("code", ""))[:16]
+        except Exception:
+            code = ""
+        if not totp_check(secret, code):
+            rec["tf_fails"] = rec.get("tf_fails", 0) + 1
+            if rec["tf_fails"] >= 5:
+                rec.pop("pending_totp", None)
+            await asyncio.sleep(0.6)
+            return web.json_response({"error": "That code didn't match. Check your phone's clock."}, status=401)
+        c = load_cfg() or {}
+        c["totp"] = secret; save_cfg(c); _SC["t"] = 0
+        rec.pop("pending_totp", None)
+        logging.info("2-step login enabled from %s", req.remote)
+        return web.json_response({"ok": True})
+
+    async def tf_disable(req):
+        rec = authed(req)
+        if not rec:
+            raise web.HTTPUnauthorized()
+        if not origin_ok(req):
+            raise web.HTTPForbidden()
+        try:
+            body = await req.json()
+            pw, code = str(body.get("password", ""))[:256], str(body.get("code", ""))[:16]
+        except Exception:
+            pw = code = ""
+        c = load_cfg() or {}
+        if not c.get("totp"):
+            return web.json_response({"ok": True})
+        if not await reauth(req, pw) or not totp_check(c["totp"], code):
+            return web.json_response({"error": "Wrong password or code."}, status=401)
+        c.pop("totp", None); save_cfg(c); _SC["t"] = 0
+        logging.info("2-step login disabled from %s", req.remote)
+        return web.json_response({"ok": True})
+
     async def logout(req):
         if not origin_ok(req):
             raise web.HTTPForbidden()
@@ -836,6 +926,10 @@ def make_app():
     app.router.add_get("/api/session", session)
     app.router.add_post("/api/login", login)
     app.router.add_post("/api/logout", logout)
+    app.router.add_get("/api/2fa/status", tf_status)
+    app.router.add_post("/api/2fa/start", tf_start)
+    app.router.add_post("/api/2fa/confirm", tf_confirm)
+    app.router.add_post("/api/2fa/disable", tf_disable)
     app.router.add_get("/ws", ws_handler)
     return app
 
@@ -1203,6 +1297,10 @@ canvas{background:#000;outline:none;display:block}
 #bar button,#bar select{padding:6px 10px;font-size:13px}#st{font-size:12px;color:#8b93a7;min-width:110px;text-align:right}
 #gh{position:fixed;display:none;pointer-events:none;z-index:3;filter:drop-shadow(0 0 3px #3b6cff)}
 #msg{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#151925ee;border:1px solid #262c3d;border-radius:10px;padding:8px 14px;font-size:13px;display:none;z-index:6}
+#m2{display:none;position:fixed;inset:0;background:#000b;z-index:9;align-items:center;justify-content:center}
+#m2 .box{background:#151925;border:1px solid #262c3d;border-radius:14px;padding:24px;width:350px;display:flex;flex-direction:column;gap:12px}
+#m2q{display:none;width:230px;height:230px;align-self:center;background:#fff;border-radius:8px;image-rendering:pixelated}
+#m2e{color:#ff7b7b;font-size:13px;min-height:1.2em}#m2t{font-size:14px;color:#c5cadb;word-break:break-all}
 </style></head><body>
 <div id=login><form id=lf><h1>FastDesk</h1><input id=pw type=password placeholder=Password autocomplete=current-password autofocus><input id=cd inputmode=numeric autocomplete=one-time-code maxlength=8 placeholder="2-step code (if enabled)"><div id=err></div><button>Connect</button></form></div>
 <div id=view><canvas id=cv tabindex=0></canvas></div>
@@ -1216,8 +1314,11 @@ canvas{background:#000;outline:none;display:block}
 <option value='["MetaLeft"]'>Windows key</option><option value='["MetaLeft","KeyR"]'>Win + R</option><option value='["MetaLeft","KeyE"]'>Win + E</option>
 <option value='["MetaLeft","KeyD"]'>Win + D</option><option value='["MetaLeft","KeyTab"]'>Win + Tab</option><option value='["AltLeft","Tab"]'>Alt + Tab</option>
 <option value='["AltLeft","F4"]'>Alt + F4</option><option value='["ControlLeft","ShiftLeft","Escape"]'>Task Manager</option><option value='["MetaLeft","KeyV"]'>Win + V</option></select>
-<button class=g id=tx>Type text</button><button class=g id=up>Send file</button><input type=file id=fi style=display:none>
+<button class=g id=tx>Type text</button><button class=g id=up>Send file</button><input type=file id=fi style=display:none><button class=g id=tf>2-step</button>
 <button class=g id=fs>Fullscreen</button><button class=g id=dc>Disconnect</button><span id=st></span></div>
+<div id=m2><div class=box><h1 style="font-size:18px">2-step login</h1><div id=m2t></div>
+<img id=m2q alt="QR code"><input id=m2p type=password placeholder=Password><input id=m2c inputmode=numeric maxlength=8 placeholder="6-digit code">
+<div id=m2e></div><div style="display:flex;gap:8px"><button id=m2b style="flex:1">Continue</button><button class=g id=m2x>Close</button></div></div></div>
 <div id=msg></div>
 <script>
 const $=s=>document.querySelector(s),cv=$('#cv'),g=cv.getContext('2d');
@@ -1277,6 +1378,22 @@ function key(d){return e=>{if(document.activeElement!==cv)return;e.preventDefaul
  else kq=kq.then(()=>send(m))}}
 addEventListener('keydown',key(1),true);addEventListener('keyup',key(0),true);
 cv.addEventListener('blur',()=>{for(const c of ['ControlLeft','ControlRight','ShiftLeft','ShiftRight','AltLeft','AltRight','MetaLeft','MetaRight'])send({t:'k',c,d:0})});
+let m2s='start';
+async function api(p,b){const r=await fetch(p,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b||{})});return[r.ok,await r.json().catch(()=>({}))]}
+function m2open(en){$('#m2').style.display='flex';$('#m2e').textContent='';$('#m2q').style.display='none';$('#m2p').value='';$('#m2c').value='';$('#m2p').style.display='';
+ if(en){m2s='off';$('#m2t').textContent='2-step login is ON. To turn it off, enter your password and a current code.';$('#m2c').style.display='';$('#m2b').textContent='Turn off'}
+ else{m2s='start';$('#m2t').textContent='Adds a 6-digit code from your phone to every login. Enter your password to begin.';$('#m2c').style.display='none';$('#m2b').textContent='Continue'}
+ $('#m2p').focus()}
+$('#tf').onclick=async()=>{const j=await(await fetch('/api/2fa/status')).json();m2open(j.enabled)};
+$('#m2x').onclick=()=>{$('#m2').style.display='none';cv.focus()};
+$('#m2b').onclick=async()=>{$('#m2e').textContent='';
+ if(m2s=='start'){const[ok,j]=await api('/api/2fa/start',{password:$('#m2p').value});if(!ok)return $('#m2e').textContent=j.error||'Failed';
+  $('#m2q').src=j.qr;$('#m2q').style.display='block';$('#m2t').textContent='Scan with an authenticator app (or type this key: '+j.secret+'), then enter the 6-digit code it shows.';
+  $('#m2p').style.display='none';$('#m2c').style.display='';$('#m2c').focus();$('#m2b').textContent='Turn on';m2s='confirm'}
+ else if(m2s=='confirm'){const[ok,j]=await api('/api/2fa/confirm',{code:$('#m2c').value});if(!ok)return $('#m2e').textContent=j.error||'Wrong code';
+  $('#m2').style.display='none';toast('2-step login is ON',5000);cv.focus()}
+ else{const[ok,j]=await api('/api/2fa/disable',{password:$('#m2p').value,code:$('#m2c').value});if(!ok)return $('#m2e').textContent=j.error||'Failed';
+  $('#m2').style.display='none';toast('2-step login is OFF',5000);cv.focus()}};
 boot();
 </script></body></html>"""
 
