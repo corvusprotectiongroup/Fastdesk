@@ -16,7 +16,7 @@ import threading, subprocess, ipaddress, datetime, shutil, logging
 from concurrent.futures import ThreadPoolExecutor
 
 APP = "FastDesk"
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 REPO = "corvusprotectiongroup/Fastdesk"
 ASSET = "FastDesk-win.exe"   # release asset name (+ ".sig2" signature)
 # Ed25519 public key; releases must be signed with the matching private key (see release.ps1)
@@ -1364,13 +1364,38 @@ def gui():
 # --------------------------------------------------------------------------- web client
 
 PAGE = r"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>FastDesk</title><style>
+<title>FastDesk</title><link rel=icon href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect x='3' y='6' width='42' height='29' rx='6' fill='%233b6cff'/%3E%3Crect x='8' y='11' width='32' height='19' rx='3' fill='%230b0d12'/%3E%3Cpath d='M17 40h14M24 35v5' stroke='%233b6cff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E"><style>
 *{box-sizing:border-box}html,body{margin:0;height:100%;background:#0b0d12;color:#e8eaf0;font:15px system-ui,Segoe UI,sans-serif;overflow:hidden}
-#login{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
-#login form{background:#151925;border:1px solid #262c3d;border-radius:14px;padding:32px;width:340px;display:flex;flex-direction:column;gap:14px}
+#login{--bg:#0b0d12;--card:#151925;--line:#262c3d;--text:#e8eaf0;--muted:#8b93a7;--accent:#3b6cff;--field:#0f1320;--err:#ff7b7b;--warn:#e0a82e;
+position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:20px;overflow:auto;color:var(--text);
+background:radial-gradient(900px 520px at 12% 8%,#1d2f6a66,transparent 60%),radial-gradient(800px 520px at 92% 92%,#40206f55,transparent 60%),var(--bg)}
+@media(prefers-color-scheme:light){#login{--bg:#eef1f7;--card:#fff;--line:#dde2ee;--text:#151925;--muted:#667089;--field:#f5f7fc;--err:#c92a2a;--warn:#a86b00;
+background:radial-gradient(900px 520px at 12% 8%,#c9d8ff99,transparent 60%),radial-gradient(800px 520px at 92% 92%,#e6d6ff88,transparent 60%),var(--bg)}#login .card{box-shadow:0 20px 50px #1a2a5a22}}
+#login .card{width:min(400px,100%);background:var(--card);border:1px solid var(--line);border-radius:18px;padding:34px 30px 22px;box-shadow:0 24px 70px #0007;text-align:center;animation:rise .45s ease both}
+@keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+#login h1{margin:12px 0 2px;font-size:27px;letter-spacing:-.4px}
+#login .sub{margin:0 0 24px;color:var(--muted);font-size:14px}
+#login form{display:flex;flex-direction:column;gap:12px;text-align:left}
+#login label{font-size:11.5px;font-weight:600;color:var(--muted);letter-spacing:.5px;text-transform:uppercase;margin-bottom:-6px}
+#login .field{position:relative}
+#login input{width:100%;background:var(--field);border:1px solid var(--line);color:var(--text);border-radius:10px;padding:13px 46px 13px 14px;font-size:16px;outline:none;transition:border-color .15s,box-shadow .15s}
+#login input:focus{border-color:var(--accent);box-shadow:0 0 0 3px #3b6cff33}
+#login input.vh{position:absolute;opacity:0;height:0;width:0;padding:0;border:0;pointer-events:none}
+#login #cd{padding:13px 14px;letter-spacing:7px;text-align:center;font-size:20px;font-variant-numeric:tabular-nums}
+#login .icon{position:absolute;right:5px;top:50%;transform:translateY(-50%);background:none;border:0;padding:9px;color:var(--muted);border-radius:8px;display:flex;cursor:pointer}
+#login .icon:hover{color:var(--text)}
+#login .hint{display:none;font-size:12px;color:var(--warn);margin-top:-4px}
+#login .link{background:none;border:0;padding:0;color:var(--accent);font-size:13px;font-weight:500;cursor:pointer;width:max-content}
+#login .f2{display:none;flex-direction:column;gap:8px}#login .f2.on{display:flex}
+#err{min-height:18px;font-size:13px;line-height:1.35;color:var(--err)}#err.info{color:var(--muted)}#err.shake{animation:shake .4s}
+@keyframes shake{20%,60%{transform:translateX(-6px)}40%,80%{transform:translateX(6px)}}
+#login .primary{background:linear-gradient(180deg,#4f7eff,#3b6cff);border:0;color:#fff;border-radius:10px;padding:13px;font-size:16px;font-weight:600;cursor:pointer;display:flex;justify-content:center;align-items:center;gap:9px;transition:filter .15s,transform .05s}
+#login .primary:hover{filter:brightness(1.08)}#login .primary:active{transform:translateY(1px)}#login .primary:disabled{opacity:.65;cursor:default;filter:none}
+#login .spin{display:none;width:16px;height:16px;border:2px solid #fff6;border-top-color:#fff;border-radius:50%;animation:sp .7s linear infinite}
+#login .primary.busy .spin{display:inline-block}@keyframes sp{to{transform:rotate(360deg)}}
+#login .foot{margin-top:18px;font-size:12px;color:var(--muted);display:flex;gap:6px;justify-content:center;align-items:center}
 h1{margin:0;font-size:22px}input,select,button{font:inherit;border-radius:8px;border:1px solid #2c3347;background:#0f1320;color:inherit;padding:10px 12px}
 button{cursor:pointer;background:#3b6cff;border-color:#3b6cff;font-weight:600}button.g{background:#1a2033;border-color:#2c3347;font-weight:400}
-#err{color:#ff7b7b;min-height:1.2em;font-size:13px}
 #view{position:fixed;inset:0;display:none;align-items:center;justify-content:center}
 canvas{background:#000;outline:none;display:block}
 #bar{position:fixed;top:0;left:50%;transform:translate(-50%,-100%);transition:transform .15s;display:flex;gap:8px;align-items:center;padding:8px 12px;background:#151925ee;border:1px solid #262c3d;border-top:0;border-radius:0 0 12px 12px;z-index:5;max-width:98vw;flex-wrap:wrap;justify-content:center}
@@ -1384,7 +1409,22 @@ canvas{background:#000;outline:none;display:block}
 #m2q{display:none;width:230px;height:230px;align-self:center;background:#fff;border-radius:8px;image-rendering:pixelated}
 #m2e{color:#ff7b7b;font-size:13px;min-height:1.2em}#m2t{font-size:14px;color:#c5cadb;word-break:break-all}
 </style></head><body>
-<div id=login><form id=lf><h1>FastDesk</h1><input id=pw type=password placeholder=Password autocomplete=current-password autofocus><input id=cd inputmode=numeric autocomplete=one-time-code maxlength=8 placeholder="2-step code (if enabled)"><div id=err></div><button>Connect</button></form></div>
+<div id=login><main class=card>
+<svg width=54 height=54 viewBox="0 0 48 48" aria-hidden=true><defs><linearGradient id=lg x1=0 y1=0 x2=1 y2=1><stop offset=0 stop-color=#5b8bff /><stop offset=1 stop-color=#7a4dff /></linearGradient></defs>
+<rect x=3 y=6 width=42 height=29 rx=6 fill=url(#lg) /><rect x=8 y=11 width=32 height=19 rx=3 fill=#0b0d12 /><path d="M17 40h14M24 35v5" stroke=url(#lg) stroke-width=3 stroke-linecap=round /><path d="M16 20l5 4-5 4M25 28h7" stroke=#fff stroke-width=2.2 fill=none stroke-linecap=round stroke-linejoin=round opacity=.9 /></svg>
+<h1>FastDesk</h1><p class=sub>Sign in to control this PC</p>
+<form id=lf autocomplete=on>
+<input class=vh type=text name=username autocomplete=username value=FastDesk tabindex=-1 aria-hidden=true>
+<label for=pw>Password</label>
+<div class=field><input id=pw type=password placeholder="Enter your password" autocomplete=current-password autofocus required><button type=button id=eye class=icon aria-label="Show password"><svg width=20 height=20 viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx=12 cy=12 r=3 /></svg></button></div>
+<div id=caps class=hint>&#8682; Caps Lock is on</div>
+<button type=button id=use2 class=link>Use a 2-step code</button>
+<div class=f2><label for=cd>2-step code</label><input id=cd inputmode=numeric autocomplete=one-time-code maxlength=8 placeholder="000000"></div>
+<div id=err role=alert aria-live=polite></div>
+<button id=go class=primary><span>Sign in</span><i class=spin></i></button>
+</form>
+<div class=foot><svg width=13 height=13 viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2.2 stroke-linecap=round stroke-linejoin=round><rect x=4 y=11 width=16 height=10 rx=2 /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg>Encrypted connection</div>
+</main></div>
 <div id=view><canvas id=cv tabindex=0></canvas></div>
 <svg id=gh width=20 height=24 viewBox="0 0 20 24"><path d="M2 2v18l5-5 4 8 3-1-4-8h7z" fill="#fff" stroke="#000" stroke-width="1.5"/></svg>
 <div id=hot></div>
@@ -1407,9 +1447,28 @@ const $=s=>document.querySelector(s),cv=$('#cv'),g=cv.getContext('2d');
 let ws,W=0,H=0,q=Promise.resolve(),kq=Promise.resolve(),fr=0,lat=0,lastT=performance.now(),pingT,tries=0,quit=false,over=false,L={x:0,y:0,t:0},rc=null;
 const PRE=[[45,60],[65,40],[85,30]];
 function toast(s,ms=2500){const m=$('#msg');m.textContent=s;m.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>m.style.display='none',ms)}
-async function boot(){const r=await fetch('/api/session');r.ok?start():($('#login').style.display='flex')}
-$('#lf').onsubmit=async e=>{e.preventDefault();const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:$('#pw').value,code:$('#cd').value})});
- if(r.ok){$('#pw').value='';$('#cd').value='';quit=false;tries=0;start()}else{$('#err').textContent=(await r.json()).error||'Failed'}};
+const EYE='<svg width=20 height=20 viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx=12 cy=12 r=3 /></svg>',EYE_OFF='<svg width=20 height=20 viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M17.9 17.9A10 10 0 0 1 12 19c-6.4 0-10-7-10-7a17 17 0 0 1 4.1-4.9M9.9 5.2A9.6 9.6 0 0 1 12 5c6.4 0 10 7 10 7a17 17 0 0 1-2.2 3.2M1 1l22 22"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>';
+let lockT=null;
+function msg(t,kind){const e=$('#err');e.className=kind||'';e.textContent=t||'';if(kind=='err'){void e.offsetWidth;e.classList.add('shake')}}
+function lock(sec){clearInterval(lockT);const end=Date.now()+sec*1000;
+ const tick=()=>{const s=Math.ceil((end-Date.now())/1000);if(s<=0){clearInterval(lockT);$('#go').disabled=false;msg('');return}$('#go').disabled=true;msg('Too many attempts. Try again in '+s+'s.','err')};tick();lockT=setInterval(tick,500)}
+function show2(on){$('.f2').classList.toggle('on',on);$('#use2').style.display=on?'none':'';if(on)setTimeout(()=>$('#cd').focus(),0)}
+if(localStorage.getItem('fd2')=='1')show2(true);
+$('#use2').onclick=()=>show2(true);
+$('#eye').onclick=()=>{const p=$('#pw'),hide=p.type=='password';p.type=hide?'text':'password';$('#eye').innerHTML=hide?EYE_OFF:EYE;$('#eye').setAttribute('aria-label',hide?'Hide password':'Show password');p.focus()};
+['keydown','keyup'].forEach(ev=>$('#pw').addEventListener(ev,e=>{$('#caps').style.display=e.getModifierState&&e.getModifierState('CapsLock')?'block':'none'}));
+$('#pw').addEventListener('blur',()=>$('#caps').style.display='none');
+$('#cd').addEventListener('input',e=>{e.target.value=e.target.value.replace(/\D/g,'').slice(0,8);if(e.target.value.length==6&&$('#pw').value)$('#lf').requestSubmit()});
+function showLogin(){$('#login').style.display='flex';setTimeout(()=>$('#pw').focus(),60)}
+async function boot(){try{const r=await fetch('/api/session');r.ok?start():showLogin()}catch(_){showLogin();msg('Cannot reach this PC. Check the connection.','err')}}
+$('#lf').onsubmit=async e=>{e.preventDefault();const b=$('#go');if(b.disabled)return;b.disabled=true;b.classList.add('busy');msg('');
+ try{const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:$('#pw').value,code:$('#cd').value})});
+  if(r.ok){if($('#cd').value)localStorage.setItem('fd2','1');$('#pw').value='';$('#cd').value='';quit=false;tries=0;b.classList.remove('busy');b.disabled=false;start();return}
+  const j=await r.json().catch(()=>({})),m=/(\d+)\s*s\b/.exec(j.error||'');
+  if(r.status==429&&m){b.classList.remove('busy');return lock(+m[1])}
+  msg(j.error||'Sign-in failed.','err');$('#cd').value='';(($('.f2').classList.contains('on')&&$('#pw').value)?$('#cd'):$('#pw')).focus()
+ }catch(_){msg('Cannot reach this PC. Check the connection.','err')}
+ b.classList.remove('busy');b.disabled=false};
 function send(o){ws&&ws.readyState==1&&ws.send(JSON.stringify(o))}
 function start(){$('#login').style.display='none';$('#view').style.display='flex';$('#bar').style.display='flex';
  ws=new WebSocket('wss://'+location.host+'/ws');ws.binaryType='arraybuffer';
@@ -1418,7 +1477,7 @@ function start(){$('#login').style.display='none';$('#view').style.display='flex
   if(!quit&&e.code!=4000&&e.code!=4001&&tries<30){tries++;toast('Connection lost — reconnecting…',60000);
    await new Promise(r=>setTimeout(r,1500));try{const r=await fetch('/api/session');if(r.ok)return start()}catch(_){return ws.onclose(e)}}
   $('#view').style.display='none';$('#bar').style.display='none';$('#login').style.display='flex';
-  $('#err').textContent=e.code==4000?'Session taken over by another viewer.':e.code==4001?'Signed out after being idle.':quit?'':'Disconnected.'};
+  msg(e.code==4000?'Session taken over by another viewer.':e.code==4001?'Signed out after being idle.':quit?'':'Disconnected.','info');setTimeout(()=>$('#pw').focus(),60)};
  ws.onmessage=m=>{if(typeof m.data=='string'){const j=JSON.parse(m.data);
    if(j.t=='hello'){W=cv.width=j.w;H=cv.height=j.h;fit();const s=$('#mon');s.innerHTML='';j.mons.forEach(x=>s.add(new Option('Monitor '+x.i+' ('+x.w+'×'+x.h+')',x.i)));s.value=j.mon}
    else if(j.t=='pong')lat=Math.round(performance.now()-j.c);
