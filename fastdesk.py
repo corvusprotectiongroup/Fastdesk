@@ -1,4 +1,4 @@
-﻿"""
+"""
 FastDesk - password-locked remote desktop (not RDP).
 
   FastDesk.exe                 -> setup wizard (first run) / status window (after install)
@@ -16,7 +16,7 @@ import threading, subprocess, ipaddress, datetime, shutil, logging
 from concurrent.futures import ThreadPoolExecutor
 
 APP = "FastDesk"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 REPO = "corvusprotectiongroup/Fastdesk"
 # Ed25519 public key; releases must be signed with the matching private key (see release.ps1)
 UPDATE_PUBKEY = "m1O07Kx7WVeRJ1fzrhWl4fYs2Ss2hoZqa1aw3eebKq0="
@@ -271,6 +271,67 @@ def clip_set(text):
     finally:
         user32.CloseClipboard()
 
+class DEVMODEW(ctypes.Structure):
+    _fields_ = [("dmDeviceName", ctypes.c_wchar * 32), ("dmSpecVersion", ctypes.c_ushort),
+                ("dmDriverVersion", ctypes.c_ushort), ("dmSize", ctypes.c_ushort),
+                ("dmDriverExtra", ctypes.c_ushort), ("dmFields", ctypes.c_ulong),
+                ("dmPositionX", ctypes.c_long), ("dmPositionY", ctypes.c_long),
+                ("dmDisplayOrientation", ctypes.c_ulong), ("dmDisplayFixedOutput", ctypes.c_ulong),
+                ("dmColor", ctypes.c_short), ("dmDuplex", ctypes.c_short), ("dmYResolution", ctypes.c_short),
+                ("dmTTOption", ctypes.c_short), ("dmCollate", ctypes.c_short), ("dmFormName", ctypes.c_wchar * 32),
+                ("dmLogPixels", ctypes.c_ushort), ("dmBitsPerPel", ctypes.c_ulong), ("dmPelsWidth", ctypes.c_ulong),
+                ("dmPelsHeight", ctypes.c_ulong), ("dmDisplayFlags", ctypes.c_ulong),
+                ("dmDisplayFrequency", ctypes.c_ulong), ("dmICMMethod", ctypes.c_ulong),
+                ("dmICMIntent", ctypes.c_ulong), ("dmMediaType", ctypes.c_ulong), ("dmDitherType", ctypes.c_ulong),
+                ("dmReserved1", ctypes.c_ulong), ("dmReserved2", ctypes.c_ulong),
+                ("dmPanningWidth", ctypes.c_ulong), ("dmPanningHeight", ctypes.c_ulong)]
+
+RES = {"timer": None}
+
+def _devmode():
+    d = DEVMODEW(); d.dmSize = ctypes.sizeof(DEVMODEW)
+    return d
+
+def set_host_resolution(w, h, test_only=False, remember=True):
+    """Switch the PRIMARY display to w x h (temporary, not saved to the registry).
+    Returns (ok, (cur_w, cur_h), available_modes)."""
+    cur = _devmode()
+    user32.EnumDisplaySettingsW(None, -1, ctypes.byref(cur))
+    orig = (cur.dmPelsWidth, cur.dmPelsHeight)
+    best, seen, i = None, set(), 0
+    m = _devmode()
+    while user32.EnumDisplaySettingsW(None, i, ctypes.byref(m)):
+        i += 1
+        if m.dmBitsPerPel < 24:
+            continue
+        if m.dmPelsWidth >= 1024:
+            seen.add((m.dmPelsWidth, m.dmPelsHeight))
+        if (m.dmPelsWidth, m.dmPelsHeight) == (w, h):
+            if best is None or abs(m.dmDisplayFrequency - cur.dmDisplayFrequency) < abs(best.dmDisplayFrequency - cur.dmDisplayFrequency):
+                best = DEVMODEW.from_buffer_copy(m)
+    modes = ["%dx%d" % s for s in sorted(seen, key=lambda s: s[0] * s[1])][-14:]
+    if orig == (w, h):
+        return True, orig, modes
+    if best is None:
+        return False, orig, modes
+    best.dmFields = 0x80000 | 0x100000 | 0x40000 | 0x400000   # width|height|bpp|frequency
+    r = user32.ChangeDisplaySettingsExW(None, ctypes.byref(best), None, 0x2 if test_only else 0, None)
+    if r == 0 and not test_only:
+        time.sleep(0.8)
+        if remember:
+            c = load_cfg() or {}
+            if "orig_res" not in c:
+                c["orig_res"] = list(orig); save_cfg(c)
+        return True, (w, h), modes
+    return r == 0, orig, modes
+
+def restore_host_resolution():
+    c = load_cfg() or {}
+    o = c.pop("orig_res", None)
+    if o:
+        set_host_resolution(o[0], o[1], remember=False)
+        save_cfg(c)
+
 # --------------------------------------------------------------------------- capture + streaming
 
 TILE = 64
@@ -294,6 +355,7 @@ class Session:
         self.need_refine = False
         self.tw, self.th = 1920, 1080     # stream is fitted inside this (never upscaled); 0 = native
         self.clip_seq = 0
+        self.reset_cap = False
 
     # ---- worker thread
     def _jpeg(self, a, q):
@@ -306,6 +368,13 @@ class Session:
     def _step(self):
         import numpy as np, mss
         from PIL import Image
+        if self.reset_cap:                # monitor layout changed: mss caches it, so recreate
+            self.reset_cap = False
+            try:
+                self.cap.close()
+            except Exception:
+                pass
+            self.cap = None
         if self.cap is None:
             self.cap = mss.mss()
         mons = self.cap.monitors
@@ -444,9 +513,6 @@ class Session:
             self.mon = int(j["i"]); self.prev = None; self.force_full = True
         elif t == "full":
             self.force_full = True
-        elif t == "res":
-            self.tw, self.th = max(0, int(j.get("w", 0))), max(0, int(j.get("h", 0)))
-            self.prev = None; self.force_full = True
         elif t == "combo":                 # e.g. ["MetaLeft","KeyR"]: press in order, release reversed
             codes = [c for c in j.get("c", []) if c in SC][:5]
             for c in codes:
@@ -456,6 +522,27 @@ class Session:
         elif t == "setclip":
             clip_set(str(j.get("s", ""))[:1_000_000])
             self.clip_seq = user32.GetClipboardSequenceNumber()
+
+    def apply_res(self, j):
+        """Runs in a worker thread (display changes can take a second or two)."""
+        mode = j.get("mode", "cap")
+        w, h = max(0, int(j.get("w", 0))), max(0, int(j.get("h", 0)))
+        out = {"t": "resinfo", "ok": True, "mode": mode, "w": w, "h": h}
+        if mode == "host" and w and h:
+            ok, cur, modes = set_host_resolution(w, h)
+            out.update(ok=ok, w=w, h=h, cur=list(cur), modes=modes)
+            self.reset_cap = True
+            self.tw, self.th = 1920, 1080
+            if ok:
+                self.tw, self.th = w, h
+        elif mode == "restore":
+            restore_host_resolution()
+            self.reset_cap = True
+            self.tw, self.th = 1920, 1080
+        else:
+            self.tw, self.th = w, h
+        self.prev = None; self.force_full = True
+        return out
 
     def release_all(self):
         for c in list(self.keys):
@@ -531,6 +618,8 @@ def make_app():
         if old is not None and not old.closed:
             await old.close(code=4000, message=b"replaced")
         ACTIVE["ws"] = ws
+        if RES["timer"]:
+            RES["timer"].cancel(); RES["timer"] = None
         s = Session(ws)
         task = asyncio.create_task(s.pump())
         task2 = asyncio.create_task(s.cursor_pump())
@@ -545,6 +634,9 @@ def make_app():
                         j = json.loads(d)
                         if j.get("t") == "p":
                             await ws.send_json({"t": "pong", "c": j.get("c")}); continue
+                        if j.get("t") == "res":
+                            info = await asyncio.get_running_loop().run_in_executor(None, s.apply_res, j)
+                            await ws.send_json(info); continue
                         s.handle(j)
                     except Exception:
                         logging.exception("bad message")
@@ -554,6 +646,8 @@ def make_app():
             s.pool.shutdown(wait=False)
             if ACTIVE["ws"] is ws:
                 ACTIVE["ws"] = None
+                lp = asyncio.get_running_loop()   # nobody back within 60s: give the host its own resolution back
+                RES["timer"] = lp.call_later(60, lambda: lp.run_in_executor(None, restore_host_resolution))
             logging.info("viewer disconnected")
         return ws
 
@@ -615,6 +709,10 @@ def run_host():
     if not cfg:
         logging.error("no config; run setup first"); return
     ensure_cert()
+    try:
+        restore_host_resolution()         # a previous run may have left the display changed
+    except Exception:
+        logging.exception("restore resolution")
     from aiohttp import web
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -906,9 +1004,9 @@ canvas{background:#000;outline:none;display:block}
 <div id=hot></div>
 <div id=bar style=display:none>
 <select id=mon title=Monitor></select>
-<select id=rs title=Resolution><option value=1920x1080 selected>1920Ã—1080</option><option value=1280x720>1280Ã—720</option><option value=0x0>Native</option></select>
+<select id=rs title="Host screen resolution"><option value=host:1920x1080 selected>Screen 1920×1080</option><option value=host:1600x900>Screen 1600×900</option><option value=host:1280x720>Screen 1280×720</option><option value=restore>Host's own size</option></select>
 <select id=qs title=Quality><option value=0>Smooth</option><option value=1 selected>Balanced</option><option value=2>Sharp</option></select>
-<select id=ks title="Send keys"><option value="">Keysâ€¦</option>
+<select id=ks title="Send keys"><option value="">Keys…</option>
 <option value='["MetaLeft"]'>Windows key</option><option value='["MetaLeft","KeyR"]'>Win + R</option><option value='["MetaLeft","KeyE"]'>Win + E</option>
 <option value='["MetaLeft","KeyD"]'>Win + D</option><option value='["MetaLeft","KeyTab"]'>Win + Tab</option><option value='["AltLeft","Tab"]'>Alt + Tab</option>
 <option value='["AltLeft","F4"]'>Alt + F4</option><option value='["ControlLeft","ShiftLeft","Escape"]'>Task Manager</option><option value='["MetaLeft","KeyV"]'>Win + V</option></select>
@@ -928,14 +1026,15 @@ function start(){$('#login').style.display='none';$('#view').style.display='flex
  ws=new WebSocket('wss://'+location.host+'/ws');ws.binaryType='arraybuffer';
  ws.onopen=()=>{tries=0;$('#msg').style.display='none';preset();res();cv.focus();pingT=setInterval(()=>send({t:'p',c:performance.now()}),2000)};
  ws.onclose=async e=>{clearInterval(pingT);$('#gh').style.display='none';
-  if(!quit&&e.code!=4000&&tries<30){tries++;toast('Connection lost â€” reconnectingâ€¦',60000);
+  if(!quit&&e.code!=4000&&tries<30){tries++;toast('Connection lost — reconnecting…',60000);
    await new Promise(r=>setTimeout(r,1500));try{const r=await fetch('/api/session');if(r.ok)return start()}catch(_){return ws.onclose(e)}}
   $('#view').style.display='none';$('#bar').style.display='none';$('#login').style.display='flex';
   $('#err').textContent=e.code==4000?'Session taken over by another viewer.':quit?'':'Disconnected.'};
  ws.onmessage=m=>{if(typeof m.data=='string'){const j=JSON.parse(m.data);
-   if(j.t=='hello'){W=cv.width=j.w;H=cv.height=j.h;fit();const s=$('#mon');s.innerHTML='';j.mons.forEach(x=>s.add(new Option('Monitor '+x.i+' ('+x.w+'Ã—'+x.h+')',x.i)));s.value=j.mon}
+   if(j.t=='hello'){W=cv.width=j.w;H=cv.height=j.h;fit();const s=$('#mon');s.innerHTML='';j.mons.forEach(x=>s.add(new Option('Monitor '+x.i+' ('+x.w+'×'+x.h+')',x.i)));s.value=j.mon}
    else if(j.t=='pong')lat=Math.round(performance.now()-j.c);
    else if(j.t=='c')cursor(j);
+   else if(j.t=='resinfo'&&j.mode=='host'){if(j.ok)toast('Host screen is now '+j.w+'×'+j.h);else toast('This PC can\'t do '+j.w+'×'+j.h+'. Available: '+j.modes.join(', '),9000)}
    else if(j.t=='clip'&&navigator.clipboard)navigator.clipboard.writeText(j.s).catch(()=>{})}
   else{const b=m.data;q=q.then(()=>frame(b))}}}
 function cursor(j){rc=j;cv.style.cursor=j.s;const r=cv.getBoundingClientRect(),gh=$('#gh');
@@ -945,11 +1044,11 @@ async function frame(buf){const dv=new DataView(buf);const n=dv.getUint16(0,true
  for(let i=0;i<n;i++){const x=dv.getUint16(o,true),y=dv.getUint16(o+2,true),w=dv.getUint16(o+4,true),h=dv.getUint16(o+6,true),l=dv.getUint32(o+8,true);o+=12;
   items.push([x,y,createImageBitmap(new Blob([new Uint8Array(buf,o,l)],{type:'image/jpeg'}))]);o+=l}
  for(const it of items){const bm=await it[2];g.drawImage(bm,it[0],it[1]);bm.close()}
- ws.send('a');fr++;const t=performance.now();if(t-lastT>1000){$('#st').textContent=W+'Ã—'+H+' Â· '+Math.round(fr*1000/(t-lastT))+' fps Â· '+lat+' ms';fr=0;lastT=t}}
+ ws.send('a');fr++;const t=performance.now();if(t-lastT>1000){$('#st').textContent=W+'×'+H+' · '+Math.round(fr*1000/(t-lastT))+' fps · '+lat+' ms';fr=0;lastT=t}}
 function fit(){if(!W)return;const s=Math.min(innerWidth/W,innerHeight/H);cv.style.width=W*s+'px';cv.style.height=H*s+'px'}
 addEventListener('resize',fit);
 function preset(){const p=PRE[$('#qs').value];send({t:'q',q:p[0],fps:p[1]})}
-function res(){const [w,h]=$('#rs').value.split('x').map(Number);send({t:'res',w,h})}
+function res(){const v=$('#rs').value;if(v=='restore')return send({t:'res',mode:'restore'});const [w,h]=v.slice(5).split('x').map(Number);send({t:'res',mode:'host',w,h});toast('Setting host screen to '+w+'×'+h+'…',4000)}
 $('#qs').onchange=preset;$('#rs').onchange=res;$('#mon').onchange=e=>send({t:'mon',i:+e.target.value});
 $('#ks').onchange=e=>{if(e.target.value)send({t:'combo',c:JSON.parse(e.target.value)});e.target.value='';cv.focus()};
 $('#tx').onclick=()=>{const s=prompt('Text to type on the remote PC:');if(s)send({t:'text',s});cv.focus()};
